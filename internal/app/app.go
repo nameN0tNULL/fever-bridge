@@ -1,0 +1,399 @@
+package app
+
+import (
+	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nameN0tNULL/fever-bridge/internal/config"
+	"github.com/nameN0tNULL/fever-bridge/internal/feed"
+	"github.com/nameN0tNULL/fever-bridge/internal/fetch"
+	"github.com/nameN0tNULL/fever-bridge/internal/fulltext"
+)
+
+//go:embed web/*
+var webFS embed.FS
+
+type cached struct {
+	data     []byte
+	finalURL string
+	expires  time.Time
+}
+
+type Server struct {
+	cfg                                                  config.Config
+	fetch                                                *fetch.Client
+	adminUser, adminPass, feverUser, feverPass, rssToken string
+	cacheMu                                              sync.Mutex
+	cache                                                map[string]cached
+}
+
+func New(cfg config.Config) (*Server, error) {
+	s := &Server{cfg: cfg, fetch: fetch.New(), adminUser: env("ADMIN_USERNAME", "admin"), adminPass: os.Getenv("ADMIN_PASSWORD"), feverUser: env("FEVER_USERNAME", "rss"), feverPass: os.Getenv("FEVER_PASSWORD"), rssToken: os.Getenv("RSS_TOKEN"), cache: map[string]cached{}}
+	if s.adminPass == "" || s.feverPass == "" || len(s.rssToken) < 24 {
+		return nil, fmt.Errorf("ADMIN_PASSWORD and FEVER_PASSWORD are required; RSS_TOKEN must be at least 24 characters")
+	}
+	return s, nil
+}
+
+func env(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		io.WriteString(w, "ok\n")
+	})
+	mux.Handle("/admin/", s.adminAuth(http.HandlerFunc(s.admin)))
+	mux.HandleFunc("/fever/", s.fever)
+	mux.HandleFunc("/rss/", s.rss)
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { http.NotFound(w, nil) })
+	return securityHeaders(mux)
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) adminAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || !secureEq(u, s.adminUser) || !secureEq(p, s.adminPass) {
+			w.Header().Set("WWW-Authenticate", `Basic realm="FeverBridge Admin"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func secureEq(a, b string) bool {
+	ah := sha256.Sum256([]byte(a))
+	bh := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ah[:], bh[:]) == 1
+}
+
+func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/admin/" {
+		b, _ := webFS.ReadFile("web/admin.html")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write(b)
+		return
+	}
+	if r.URL.Path == "/admin/api/sources" {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(s.cfg.Sources)
+		return
+	}
+	if r.URL.Path == "/admin/api/probe" && r.Method == http.MethodPost {
+		var req struct {
+			URL string `json:"url"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			http.Error(w, "bad JSON", 400)
+			return
+		}
+		data, finalURL, err := s.cachedGet(r.Context(), req.URL)
+		if err != nil {
+			http.Error(w, err.Error(), 502)
+			return
+		}
+		result := map[string]any{"final_url": finalURL, "bytes": len(data), "looks_like_feed": strings.Contains(strings.ToLower(string(data[:min(len(data), 2048)])), "<rss") || strings.Contains(strings.ToLower(string(data[:min(len(data), 2048)])), "<feed")}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(result)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (s *Server) fever(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", 400)
+		return
+	}
+	auth := s.validFever(r.Form.Get("api_key"))
+	out := map[string]any{"api_version": 3, "auth": boolInt(auth), "last_refreshed_on_time": time.Now().Unix()}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if !auth {
+		json.NewEncoder(w).Encode(out)
+		return
+	}
+	if _, ok := r.URL.Query()["groups"]; ok {
+		groups, feedsGroups := s.groups()
+		out["groups"] = groups
+		out["feeds_groups"] = feedsGroups
+	}
+	if _, ok := r.URL.Query()["feeds"]; ok {
+		out["feeds"] = s.feverFeeds()
+	}
+	if _, ok := r.URL.Query()["items"]; ok {
+		items, err := s.feverItems(r.Context(), r.URL.Query())
+		if err != nil {
+			out["error"] = err.Error()
+		} else {
+			out["items"] = items
+			out["total_items"] = len(items)
+		}
+	}
+	if _, ok := r.URL.Query()["unread_item_ids"]; ok {
+		out["unread_item_ids"] = ""
+	}
+	if _, ok := r.URL.Query()["saved_item_ids"]; ok {
+		out["saved_item_ids"] = ""
+	}
+	json.NewEncoder(w).Encode(out)
+}
+
+func (s *Server) validFever(got string) bool {
+	sum := md5.Sum([]byte(s.feverUser + ":" + s.feverPass))
+	expected := hex.EncodeToString(sum[:])
+	return secureEq(got, expected)
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func (s *Server) feverFeeds() []map[string]any {
+	out := make([]map[string]any, 0, len(s.cfg.Sources))
+	for _, src := range s.cfg.Sources {
+		out = append(out, map[string]any{"id": feed.StableFeedID(src.ID), "favicon_id": 0, "title": src.Title, "url": src.URL, "site_url": src.URL, "is_spark": 0, "last_updated_on_time": time.Now().Unix()})
+	}
+	return out
+}
+
+func (s *Server) groups() ([]map[string]any, []map[string]any) {
+	m := map[string][]string{}
+	for _, src := range s.cfg.Sources {
+		id := strconv.FormatInt(feed.StableFeedID(src.ID), 10)
+		m[src.Group] = append(m[src.Group], id)
+	}
+	names := make([]string, 0, len(m))
+	for k := range m {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	g := []map[string]any{}
+	fg := []map[string]any{}
+	for _, name := range names {
+		gid := feed.StableGroupID(name)
+		g = append(g, map[string]any{"id": gid, "title": name})
+		fg = append(fg, map[string]any{"group_id": gid, "feed_ids": strings.Join(m[name], ",")})
+	}
+	return g, fg
+}
+
+func (s *Server) feverItems(ctx context.Context, q url.Values) ([]map[string]any, error) {
+	all, err := s.loadItems(ctx)
+	if err != nil {
+		return nil, err
+	}
+	since, _ := strconv.ParseInt(q.Get("since_id"), 10, 64)
+	maxID, _ := strconv.ParseInt(q.Get("max_id"), 10, 64)
+	wanted := map[int64]bool{}
+	if ids := q.Get("with_ids"); ids != "" {
+		for _, x := range strings.Split(ids, ",") {
+			if n, e := strconv.ParseInt(strings.TrimSpace(x), 10, 64); e == nil {
+				wanted[n] = true
+			}
+		}
+	}
+	filtered := make([]feed.Item, 0, len(all))
+	for _, it := range all {
+		if len(wanted) > 0 {
+			if !wanted[it.ID] {
+				continue
+			}
+		} else {
+			if since > 0 && it.ID <= since {
+				continue
+			}
+			if maxID > 0 && it.ID >= maxID {
+				continue
+			}
+		}
+		filtered = append(filtered, it)
+	}
+	if len(wanted) == 0 && len(filtered) > 50 {
+		filtered = filtered[:50]
+	}
+	out := make([]map[string]any, 0, len(filtered))
+	for _, it := range filtered {
+		content := it.Content
+		src := s.sourceByFeedID(it.FeedID)
+		if src != nil && src.FullText && it.URL != "" {
+			if data, finalURL, e := s.cachedGet(ctx, it.URL); e == nil {
+				content = fulltext.Extract(data, finalURL)
+			}
+		}
+		out = append(out, map[string]any{"id": it.ID, "feed_id": it.FeedID, "title": it.Title, "author": it.Author, "html": content, "url": it.URL, "is_saved": 0, "is_read": 0, "created_on_time": it.Published.Unix()})
+	}
+	return out, nil
+}
+
+func (s *Server) loadItems(ctx context.Context) ([]feed.Item, error) {
+	var all []feed.Item
+	var firstErr error
+	for _, src := range s.cfg.Sources {
+		data, finalURL, err := s.cachedGet(ctx, src.URL)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: %w", src.ID, err)
+			}
+			continue
+		}
+		p, err := feed.Parse(data, src.ID, finalURL)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: %w", src.ID, err)
+			}
+			continue
+		}
+		all = append(all, p.Items...)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
+	if len(all) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return all, nil
+}
+
+func (s *Server) sourceByFeedID(id int64) *config.Source {
+	for i := range s.cfg.Sources {
+		if feed.StableFeedID(s.cfg.Sources[i].ID) == id {
+			return &s.cfg.Sources[i]
+		}
+	}
+	return nil
+}
+
+func (s *Server) rss(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) != 3 || parts[0] != "rss" || !secureEq(parts[1], s.rssToken) {
+		http.NotFound(w, r)
+		return
+	}
+	sourceID := strings.TrimSuffix(parts[2], ".xml")
+	var src *config.Source
+	for i := range s.cfg.Sources {
+		if s.cfg.Sources[i].ID == sourceID {
+			src = &s.cfg.Sources[i]
+			break
+		}
+	}
+	if src == nil {
+		http.NotFound(w, r)
+		return
+	}
+	data, finalURL, err := s.cachedGet(r.Context(), src.URL)
+	if err != nil {
+		http.Error(w, "upstream unavailable", 502)
+		return
+	}
+	parsed, err := feed.Parse(data, src.ID, finalURL)
+	if err != nil {
+		http.Error(w, "invalid feed", 502)
+		return
+	}
+	type Item struct {
+		XMLName     xml.Name `xml:"item"`
+		Title       string   `xml:"title"`
+		Link        string   `xml:"link"`
+		GUID        string   `xml:"guid"`
+		PubDate     string   `xml:"pubDate"`
+		Description string   `xml:"description"`
+	}
+	type Channel struct {
+		XMLName     xml.Name `xml:"channel"`
+		Title       string   `xml:"title"`
+		Link        string   `xml:"link"`
+		Description string   `xml:"description"`
+		Items       []Item   `xml:"item"`
+	}
+	type RSS struct {
+		XMLName xml.Name `xml:"rss"`
+		Version string   `xml:"version,attr"`
+		Channel Channel  `xml:"channel"`
+	}
+	rr := RSS{Version: "2.0", Channel: Channel{Title: src.Title, Link: parsed.SiteURL, Description: "Full-text feed generated by FeverBridge"}}
+	for _, it := range parsed.Items {
+		content := it.Content
+		if src.FullText && it.URL != "" {
+			if b, u, e := s.cachedGet(r.Context(), it.URL); e == nil {
+				content = fulltext.Extract(b, u)
+			}
+		}
+		rr.Channel.Items = append(rr.Channel.Items, Item{Title: it.Title, Link: it.URL, GUID: it.GUID, PubDate: it.Published.Format(time.RFC1123Z), Description: content})
+	}
+	w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+	w.Write([]byte(xml.Header))
+	xml.NewEncoder(w).Encode(rr)
+}
+
+func (s *Server) cachedGet(ctx context.Context, u string) ([]byte, string, error) {
+	now := time.Now()
+	s.cacheMu.Lock()
+	if c, ok := s.cache[u]; ok && now.Before(c.expires) {
+		data := append([]byte(nil), c.data...)
+		final := c.finalURL
+		s.cacheMu.Unlock()
+		return data, final, nil
+	}
+	s.cacheMu.Unlock()
+	data, final, err := s.fetch.Get(ctx, u)
+	if err != nil {
+		return nil, "", err
+	}
+	s.cacheMu.Lock()
+	if len(s.cache) > 128 {
+		for k, c := range s.cache {
+			if now.After(c.expires) {
+				delete(s.cache, k)
+			}
+		}
+	}
+	s.cache[u] = cached{data: append([]byte(nil), data...), finalURL: final, expires: now.Add(5 * time.Minute)}
+	s.cacheMu.Unlock()
+	return data, final, nil
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func LogStartup(addr string, cfg config.Config) {
+	log.Printf("FeverBridge listening on %s with %d source(s)", addr, len(cfg.Sources))
+}
