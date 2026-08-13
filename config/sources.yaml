@@ -1,4 +1,12 @@
 sources:
+  - id: "cn-nytimes"
+    title: "纽约时报"
+    url: "https://cn.nytimes.com/rss/"
+    group: "Subscriptions"
+    full_text: true
+    selector: ""
+    plugin: ""
+    bilingual: false
   - id: "cnbeta"
     title: "cnbeta"
     url: "http://feeds2.feedburner.com/cnbeta-full"
@@ -15,14 +23,6 @@ sources:
     selector: ""
     plugin: ""
     bilingual: false
-  - id: "ycombinator-news"
-    title: "Y Combinator News"
-    url: "https://news.ycombinator.com/rss"
-    group: "Tech"
-    full_text: true
-    selector: ""
-    plugin: ""
-    bilingual: true
   - id: "reuters-china"
     title: "Reuters China / 路透中国"
     url: "https://www.reuters.com/world/china/"
@@ -30,4 +30,12 @@ sources:
     full_text: false
     selector: ""
     plugin: "reuters-radar"
+    bilingual: true
+  - id: "ycombinator-news"
+    title: "Y Combinator News"
+    url: "https://news.ycombinator.com/rss"
+    group: "Tech"
+    full_text: true
+    selector: ""
+    plugin: ""
     bilingual: true
