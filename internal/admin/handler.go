@@ -1,0 +1,324 @@
+package admin
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/nameN0tNULL/fever-bridge/internal/config"
+	"github.com/nameN0tNULL/fever-bridge/internal/fetch"
+	"github.com/nameN0tNULL/fever-bridge/internal/githubconfig"
+	"github.com/nameN0tNULL/fever-bridge/internal/sourceplugins"
+)
+
+type Handler struct {
+	next      http.Handler
+	store     *githubconfig.Store
+	fallback  config.Config
+	fetch     *fetch.Client
+	adminUser string
+	adminPass string
+}
+
+func New(next http.Handler, fallback config.Config, store *githubconfig.Store, user, pass string) http.Handler {
+	return &Handler{next: next, fallback: fallback, store: store, fetch: fetch.New(), adminUser: user, adminPass: pass}
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.URL.Path, "/admin/") {
+		h.next.ServeHTTP(w, r)
+		return
+	}
+	if !h.authorized(r) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="FeverBridge Admin"`)
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'")
+
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/admin/":
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, pageHTML)
+	case r.Method == http.MethodGet && r.URL.Path == "/admin/app.js":
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		io.WriteString(w, appJS)
+	case r.Method == http.MethodGet && r.URL.Path == "/admin/api/sources":
+		h.listSources(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/admin/api/plugins":
+		jsonResponse(w, map[string]any{"plugins": sourceplugins.IDs(), "translation_configured": false})
+	case r.Method == http.MethodPost && r.URL.Path == "/admin/api/probe":
+		h.requireJSON(w, r, h.probe)
+	case r.Method == http.MethodPost && r.URL.Path == "/admin/api/sources":
+		h.requireJSON(w, r, h.createSource)
+	case strings.HasPrefix(r.URL.Path, "/admin/api/sources/") && r.Method == http.MethodPut:
+		h.requireJSON(w, r, h.updateSource)
+	case strings.HasPrefix(r.URL.Path, "/admin/api/sources/") && r.Method == http.MethodDelete:
+		h.deleteSource(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (h *Handler) authorized(r *http.Request) bool {
+	u, p, ok := r.BasicAuth()
+	return ok && secureEq(u, h.adminUser) && secureEq(p, h.adminPass)
+}
+
+func secureEq(a, b string) bool {
+	ah := sha256.Sum256([]byte(a))
+	bh := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ah[:], bh[:]) == 1
+}
+
+func (h *Handler) requireJSON(w http.ResponseWriter, r *http.Request, fn func(http.ResponseWriter, *http.Request)) {
+	if !strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+		http.Error(w, "application/json required", http.StatusUnsupportedMediaType)
+		return
+	}
+	fn(w, r)
+}
+
+func (h *Handler) loadConfig(ctx context.Context) (config.Config, error) {
+	if h.store == nil || !h.store.Enabled() {
+		return h.fallback, nil
+	}
+	data, _, err := h.store.Load(ctx)
+	if err != nil {
+		return config.Config{}, err
+	}
+	return config.ParseYAML(bytes.NewReader(data))
+}
+
+func (h *Handler) saveConfig(ctx context.Context, cfg config.Config, message string) error {
+	if h.store == nil || !h.store.Enabled() {
+		return fmt.Errorf("GitHub persistence is not configured; set GITHUB_TOKEN and GITHUB_REPOSITORY")
+	}
+	return h.store.Save(ctx, config.MarshalYAML(cfg), message)
+}
+
+func (h *Handler) listSources(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.loadConfig(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	jsonResponse(w, map[string]any{"sources": cfg.Sources, "writable": h.store != nil && h.store.Enabled()})
+}
+
+func (h *Handler) createSource(w http.ResponseWriter, r *http.Request) {
+	var src config.Source
+	if err := decodeJSON(r, &src); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	if err := validateSource(src); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	cfg, err := h.loadConfig(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), 502)
+		return
+	}
+	for _, existing := range cfg.Sources {
+		if existing.ID == src.ID {
+			http.Error(w, "source id already exists", 409)
+			return
+		}
+	}
+	cfg.Sources = append(cfg.Sources, src)
+	sort.Slice(cfg.Sources, func(i, j int) bool { return cfg.Sources[i].ID < cfg.Sources[j].ID })
+	if err := h.saveConfig(r.Context(), cfg, "config: add source "+src.ID); err != nil {
+		http.Error(w, err.Error(), 502)
+		return
+	}
+	jsonResponse(w, map[string]any{"ok": true, "source": src, "redeploying": true})
+}
+
+func (h *Handler) updateSource(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/admin/api/sources/")
+	var src config.Source
+	if err := decodeJSON(r, &src); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	if src.ID == "" {
+		src.ID = id
+	}
+	if src.ID != id {
+		http.Error(w, "source id cannot be changed; delete and recreate it", 400)
+		return
+	}
+	if err := validateSource(src); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	cfg, err := h.loadConfig(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), 502)
+		return
+	}
+	found := false
+	for i := range cfg.Sources {
+		if cfg.Sources[i].ID == id {
+			cfg.Sources[i] = src
+			found = true
+			break
+		}
+	}
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	if err := h.saveConfig(r.Context(), cfg, "config: update source "+id); err != nil {
+		http.Error(w, err.Error(), 502)
+		return
+	}
+	jsonResponse(w, map[string]any{"ok": true, "source": src, "redeploying": true})
+}
+
+func (h *Handler) deleteSource(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/admin/api/sources/")
+	cfg, err := h.loadConfig(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), 502)
+		return
+	}
+	out := cfg.Sources[:0]
+	found := false
+	for _, src := range cfg.Sources {
+		if src.ID == id {
+			found = true
+			continue
+		}
+		out = append(out, src)
+	}
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	cfg.Sources = out
+	if err := h.saveConfig(r.Context(), cfg, "config: delete source "+id); err != nil {
+		http.Error(w, err.Error(), 502)
+		return
+	}
+	jsonResponse(w, map[string]any{"ok": true, "redeploying": true})
+}
+
+func validateSource(src config.Source) error {
+	if ok, _ := regexp.MatchString(`^[a-z0-9][a-z0-9_-]{0,63}$`, src.ID); !ok {
+		return fmt.Errorf("id must match [a-z0-9][a-z0-9_-]{0,63}")
+	}
+	if strings.TrimSpace(src.Title) == "" {
+		return fmt.Errorf("title is required")
+	}
+	u, err := url.Parse(src.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("url must be an absolute http/https URL")
+	}
+	if src.Group == "" {
+		src.Group = "Subscriptions"
+	}
+	if src.Plugin != "" {
+		if _, ok := sourceplugins.Get(src.Plugin); !ok {
+			return fmt.Errorf("unknown plugin %q", src.Plugin)
+		}
+	}
+	return nil
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("bad JSON: %w", err)
+	}
+	return nil
+}
+
+func (h *Handler) probe(w http.ResponseWriter, r *http.Request) {
+	var req struct{ URL string `json:"url"` }
+	if err := decodeJSON(r, &req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	u, err := url.Parse(req.URL)
+	if err != nil || u.Host == "" {
+		http.Error(w, "invalid URL", 400)
+		return
+	}
+	host := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
+	if host == "reuters.com" && strings.HasPrefix(u.Path, "/world/china") {
+		jsonResponse(w, map[string]any{
+			"final_url": req.URL, "plugin_suggestion": "reuters-china", "looks_like_feed": false,
+			"note": "Reuters public full-text scraping is disabled. Configure a Reuters-authorized feed/API via REUTERS_CHINA_AUTHORIZED_FEED_URL.",
+		})
+		return
+	}
+	data, finalURL, err := h.fetch.Get(r.Context(), req.URL)
+	if err != nil {
+		http.Error(w, err.Error(), 502)
+		return
+	}
+	looks := looksLikeFeed(data)
+	discovered := ""
+	if !looks {
+		discovered = discoverFeed(data, finalURL)
+	}
+	jsonResponse(w, map[string]any{"final_url": finalURL, "bytes": len(data), "looks_like_feed": looks, "discovered_feed": discovered})
+}
+
+func looksLikeFeed(data []byte) bool {
+	s := strings.ToLower(string(data[:min(len(data), 4096)]))
+	return strings.Contains(s, "<rss") || strings.Contains(s, "<feed") || strings.Contains(s, "<rdf:rdf")
+}
+
+var linkTagRE = regexp.MustCompile(`(?is)<link\b[^>]*>`)
+var attrRE = regexp.MustCompile(`(?is)([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*["']([^"']*)["']`)
+
+func discoverFeed(data []byte, base string) string {
+	for _, raw := range linkTagRE.FindAllString(string(data), 64) {
+		attrs := map[string]string{}
+		for _, m := range attrRE.FindAllStringSubmatch(raw, -1) {
+			attrs[strings.ToLower(m[1])] = m[2]
+		}
+		rel := strings.ToLower(attrs["rel"])
+		typ := strings.ToLower(attrs["type"])
+		if !strings.Contains(rel, "alternate") || !(strings.Contains(typ, "rss") || strings.Contains(typ, "atom") || strings.Contains(typ, "xml")) {
+			continue
+		}
+		ref, err := url.Parse(attrs["href"])
+		if err != nil || ref.String() == "" {
+			continue
+		}
+		b, err := url.Parse(base)
+		if err == nil {
+			return b.ResolveReference(ref).String()
+		}
+		return ref.String()
+	}
+	return ""
+}
+
+func jsonResponse(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(v)
+}
+
+func min(a, b int) int {
+	if a < b { return a }
+	return b
+}
