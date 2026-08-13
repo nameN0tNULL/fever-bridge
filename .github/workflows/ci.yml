@@ -19,6 +19,8 @@ jobs:
           cache: false
       - run: go test ./...
       - run: go build ./cmd/server
+      - name: Check Cloudflare translator JavaScript
+        run: node --check deploy/cloudflare-translator/src/index.js
 
   render-smoke:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -64,6 +66,7 @@ jobs:
           feeds = data.get('feeds') or []
           groups = data.get('groups') or []
           assert any(feed.get('url') == 'https://go.dev/blog/feed.atom' for feed in feeds), feeds
+          assert any(feed.get('url') == 'https://www.reuters.com/world/china/' for feed in feeds), feeds
           assert groups, data
           print(f"Authenticated Fever OK: {len(feeds)} feed(s), {len(groups)} group(s)")
           PY
