@@ -40,10 +40,10 @@ sources:
     plugin: ""
     bilingual: true
   - id: "zaobao"
-    title: "zaobao"
-    url: "https://rsshub.app/zaobao/realtime/china"
+    title: "Zaobao China"
+    url: "https://www.zaobao.com.sg/realtime/china/"
     group: "Subscriptions"
     full_text: false
     selector: ""
-    plugin: ""
+    plugin: "zaobao-realtime"
     bilingual: false
