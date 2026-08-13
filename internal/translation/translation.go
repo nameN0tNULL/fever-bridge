@@ -3,12 +3,15 @@ package translation
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -20,10 +23,18 @@ type Noop struct{}
 
 func (Noop) TranslateHTML(_ context.Context, html, _, _ string) (string, error) { return html, nil }
 
+type cached struct {
+	text    string
+	expires time.Time
+}
+
 type Webhook struct {
 	URL   string
 	Token string
 	HTTP  *http.Client
+
+	mu    sync.Mutex
+	cache map[string]cached
 }
 
 func FromEnv() Translator {
@@ -31,7 +42,12 @@ func FromEnv() Translator {
 	if u == "" {
 		return nil
 	}
-	return &Webhook{URL: u, Token: os.Getenv("TRANSLATION_WEBHOOK_TOKEN"), HTTP: &http.Client{Timeout: 45 * time.Second}}
+	return &Webhook{
+		URL:   u,
+		Token: os.Getenv("TRANSLATION_WEBHOOK_TOKEN"),
+		HTTP:  &http.Client{Timeout: 45 * time.Second},
+		cache: map[string]cached{},
+	}
 }
 
 type request struct {
@@ -46,6 +62,15 @@ type response struct {
 }
 
 func (w *Webhook) TranslateHTML(ctx context.Context, html, sourceLang, targetLang string) (string, error) {
+	key := cacheKey(html, sourceLang, targetLang)
+	now := time.Now()
+	w.mu.Lock()
+	if c, ok := w.cache[key]; ok && now.Before(c.expires) {
+		w.mu.Unlock()
+		return c.text, nil
+	}
+	w.mu.Unlock()
+
 	payload, err := json.Marshal(request{Text: html, Format: "html", SourceLang: sourceLang, TargetLang: targetLang})
 	if err != nil {
 		return "", err
@@ -78,7 +103,29 @@ func (w *Webhook) TranslateHTML(ctx context.Context, html, sourceLang, targetLan
 	if strings.TrimSpace(out.Text) == "" {
 		return "", fmt.Errorf("translation webhook returned empty text")
 	}
+
+	w.mu.Lock()
+	if w.cache == nil {
+		w.cache = map[string]cached{}
+	}
+	if len(w.cache) >= 512 {
+		for k, c := range w.cache {
+			if now.After(c.expires) {
+				delete(w.cache, k)
+			}
+		}
+		if len(w.cache) >= 512 {
+			w.cache = map[string]cached{}
+		}
+	}
+	w.cache[key] = cached{text: out.Text, expires: now.Add(12 * time.Hour)}
+	w.mu.Unlock()
 	return out.Text, nil
+}
+
+func cacheKey(text, sourceLang, targetLang string) string {
+	h := sha256.Sum256([]byte(sourceLang + "\x00" + targetLang + "\x00" + text))
+	return hex.EncodeToString(h[:])
 }
 
 func BilingualHTML(chinese, english string) string {
