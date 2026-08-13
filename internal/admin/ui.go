@@ -1,0 +1,59 @@
+package admin
+
+const pageHTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FeverBridge Admin</title>
+<style>
+:root{font-family:system-ui,-apple-system,sans-serif;color:#171717;background:#fafafa}body{max-width:1100px;margin:32px auto;padding:0 18px}h1{margin-bottom:4px}.muted{color:#666}.card{background:#fff;border:1px solid #ddd;border-radius:12px;padding:18px;margin:18px 0}label{display:block;font-size:13px;font-weight:600;margin:10px 0 4px}input,select,button{font:inherit}input[type=text],input[type=url],select{box-sizing:border-box;width:100%;padding:9px;border:1px solid #bbb;border-radius:7px}.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}.checks{display:flex;gap:20px;margin:14px 0}.checks label{font-weight:500;margin:0}button{padding:8px 12px;border-radius:7px;border:1px solid #aaa;background:#f5f5f5;cursor:pointer}.primary{background:#111;color:#fff;border-color:#111}.danger{color:#a00}.actions{display:flex;gap:8px;align-items:center;margin-top:14px}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:10px 8px;border-bottom:1px solid #eee;vertical-align:top}code{font-size:12px}#status{white-space:pre-wrap;background:#f4f4f4;border-radius:8px;padding:10px;min-height:20px}.pill{display:inline-block;padding:2px 7px;border-radius:999px;background:#eee;font-size:12px}@media(max-width:700px){.row{grid-template-columns:1fr}table{font-size:13px}.hide-small{display:none}}
+</style>
+</head>
+<body>
+<h1>FeverBridge</h1>
+<p class="muted">GitHub-backed private RSS / Fever bridge. 保存配置后 Render 会自动重新部署。</p>
+
+<section class="card">
+<h2>添加 / 编辑消息源</h2>
+<form id="source-form">
+<div class="row"><div><label for="id">ID</label><input id="id" name="id" type="text" placeholder="my-feed" required></div><div><label for="title">标题</label><input id="title" name="title" type="text" placeholder="My Feed" required></div></div>
+<label for="url">网站或 Feed URL</label><div class="actions"><input id="url" name="url" type="url" placeholder="https://example.com" required><button type="button" id="probe">Probe</button></div>
+<div class="row"><div><label for="group">分组</label><input id="group" name="group" type="text" value="Subscriptions"></div><div><label for="plugin">专用插件</label><select id="plugin" name="plugin"><option value="">通用 RSS/Atom</option><option value="reuters-china">Reuters China（需要授权源）</option></select></div></div>
+<label for="selector">正文 Selector（预留）</label><input id="selector" name="selector" type="text" placeholder="例如 article .content">
+<div class="checks"><label><input id="full_text" type="checkbox"> 抓取原文全文</label><label><input id="bilingual" type="checkbox"> 中英对照</label></div>
+<div class="actions"><button class="primary" type="submit">保存</button><button type="button" id="reset">清空</button><span id="mode" class="pill">新增</span></div>
+</form>
+</section>
+
+<section class="card"><h2>状态</h2><div id="status">Loading…</div></section>
+
+<section class="card">
+<h2>已配置消息源</h2>
+<table><thead><tr><th>ID / 标题</th><th class="hide-small">分组</th><th>类型</th><th class="hide-small">URL</th><th>操作</th></tr></thead><tbody id="sources"></tbody></table>
+</section>
+<script src="/admin/app.js" defer></script>
+</body></html>`
+
+const appJS = `
+const $ = s => document.querySelector(s);
+let sources = [];
+let editing = null;
+function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function status(v){$('#status').textContent=typeof v==='string'?v:JSON.stringify(v,null,2);}
+async function api(url, opts={}){const r=await fetch(url,opts); const text=await r.text(); let data; try{data=JSON.parse(text)}catch{data=text} if(!r.ok)throw new Error(typeof data==='string'?data:(data.error||JSON.stringify(data))); return data;}
+function render(){
+ $('#sources').innerHTML=sources.map(s=>`<tr><td><strong>${esc(s.ID)}</strong><br>${esc(s.Title)}</td><td class="hide-small">${esc(s.Group)}</td><td>${s.Plugin?`<span class="pill">${esc(s.Plugin)}</span>`:'RSS/Atom'}${s.Bilingual?' <span class="pill">中英</span>':''}</td><td class="hide-small"><a href="${esc(s.URL)}" rel="noreferrer">${esc(s.URL)}</a></td><td><button data-edit="${esc(s.ID)}">编辑</button> <button class="danger" data-del="${esc(s.ID)}">删除</button></td></tr>`).join('');
+ document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>edit(b.dataset.edit));
+ document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>removeSource(b.dataset.del));
+}
+async function load(){try{const d=await api('/admin/api/sources'); sources=d.sources||[]; render(); status(d.writable?'配置可写：保存后会提交 GitHub 并触发 Render 重部署。':'只读模式：请配置 GITHUB_TOKEN / GITHUB_REPOSITORY。');}catch(e){status(e.message)}}
+function edit(id){const s=sources.find(x=>x.ID===id);if(!s)return; editing=id; $('#id').value=s.ID;$('#id').disabled=true;$('#title').value=s.Title;$('#url').value=s.URL;$('#group').value=s.Group||'Subscriptions';$('#selector').value=s.Selector||'';$('#plugin').value=s.Plugin||'';$('#full_text').checked=!!s.FullText;$('#bilingual').checked=!!s.Bilingual;$('#mode').textContent='编辑 '+id;window.scrollTo({top:0,behavior:'smooth'});}
+function reset(){editing=null;$('#source-form').reset();$('#group').value='Subscriptions';$('#id').disabled=false;$('#mode').textContent='新增';}
+function payload(){return {ID:$('#id').value.trim(),Title:$('#title').value.trim(),URL:$('#url').value.trim(),Group:$('#group').value.trim()||'Subscriptions',FullText:$('#full_text').checked,Selector:$('#selector').value.trim(),Plugin:$('#plugin').value,Bilingual:$('#bilingual').checked};}
+$('#source-form').onsubmit=async ev=>{ev.preventDefault();try{const p=payload();const url=editing?'/admin/api/sources/'+encodeURIComponent(editing):'/admin/api/sources';const method=editing?'PUT':'POST';const d=await api(url,{method,headers:{'content-type':'application/json'},body:JSON.stringify(p)});status(d);reset();await load();}catch(e){status(e.message)}};
+$('#reset').onclick=reset;
+$('#probe').onclick=async()=>{const u=$('#url').value.trim();if(!u)return;try{status('Probing…');const d=await api('/admin/api/probe',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:u})});status(d);if(d.plugin_suggestion){$('#plugin').value=d.plugin_suggestion;if(d.plugin_suggestion==='reuters-china'){$('#full_text').checked=true;$('#bilingual').checked=true;}}else if(d.discovered_feed){$('#url').value=d.discovered_feed;}}catch(e){status(e.message)}};
+async function removeSource(id){if(!confirm('删除 '+id+'？'))return;try{const d=await api('/admin/api/sources/'+encodeURIComponent(id),{method:'DELETE'});status(d);await load();}catch(e){status(e.message)}}
+load();
+`
