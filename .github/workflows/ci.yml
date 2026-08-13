@@ -19,3 +19,53 @@ jobs:
           cache: false
       - run: go test ./...
       - run: go build ./cmd/server
+
+  render-smoke:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      BASE_URL: https://fever-bridge.onrender.com
+    steps:
+      - name: Wait for Render health endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 36); do
+            if body=$(curl -fsS --max-time 20 "$BASE_URL/healthz" 2>/dev/null) && [ "$body" = "ok" ]; then
+              echo "healthz OK"
+              exit 0
+            fi
+            echo "Render not ready yet (attempt $i)"
+            sleep 5
+          done
+          echo "healthz did not become ready"
+          exit 1
+
+      - name: Verify public surface is closed
+        shell: bash
+        run: |
+          set -euo pipefail
+          root_status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$BASE_URL/")
+          admin_status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$BASE_URL/admin/")
+          rss_status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$BASE_URL/rss/invalid-token/example.xml")
+          test "$root_status" = "404"
+          test "$admin_status" = "401"
+          test "$rss_status" = "404"
+          echo "root=$root_status admin=$admin_status invalid_rss=$rss_status"
+
+      - name: Verify Fever rejects an invalid API key
+        shell: bash
+        run: |
+          set -euo pipefail
+          response=$(curl -fsS --max-time 20 -X POST \
+            -H 'Content-Type: application/x-www-form-urlencoded' \
+            --data 'api_key=invalid' \
+            "$BASE_URL/fever/?api")
+          python3 - "$response" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          assert data.get('api_version') == 3, data
+          assert data.get('auth') == 0, data
+          print('Fever invalid-key rejection OK')
+          PY
