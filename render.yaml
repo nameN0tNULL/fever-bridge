@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: fever-bridge
+    runtime: go
+    plan: free
+    buildCommand: go build -trimpath -ldflags="-s -w" -o bin/fever-bridge ./cmd/server
+    startCommand: ./bin/fever-bridge
+    healthCheckPath: /healthz
+    envVars:
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: FEVER_USERNAME
+        value: rss
+      - key: FEVER_PASSWORD
+        sync: false
+      - key: RSS_TOKEN
+        sync: false
