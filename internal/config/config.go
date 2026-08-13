@@ -11,12 +11,14 @@ import (
 )
 
 type Source struct {
-	ID       string
-	Title    string
-	URL      string
-	Group    string
-	FullText bool
-	Selector string
+	ID        string
+	Title     string
+	URL       string
+	Group     string
+	FullText  bool
+	Selector  string
+	Plugin    string
+	Bilingual bool
 }
 
 type Config struct {
@@ -79,6 +81,14 @@ func ParseYAML(r io.Reader) (Config, error) {
 			cur.FullText = b
 		case "selector":
 			cur.Selector = v
+		case "plugin":
+			cur.Plugin = v
+		case "bilingual":
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: bilingual: %w", lineNo, err)
+			}
+			cur.Bilingual = b
 		default:
 			return Config{}, fmt.Errorf("line %d: unsupported key %q", lineNo, k)
 		}
@@ -111,13 +121,13 @@ func MarshalYAML(cfg Config) []byte {
 		fmt.Fprintf(&b, "    group: %s\n", quote(s.Group))
 		fmt.Fprintf(&b, "    full_text: %t\n", s.FullText)
 		fmt.Fprintf(&b, "    selector: %s\n", quote(s.Selector))
+		fmt.Fprintf(&b, "    plugin: %s\n", quote(s.Plugin))
+		fmt.Fprintf(&b, "    bilingual: %t\n", s.Bilingual)
 	}
 	return b.Bytes()
 }
 
-func quote(s string) string {
-	return strconv.Quote(s)
-}
+func quote(s string) string { return strconv.Quote(s) }
 
 func unquote(s string) string {
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
