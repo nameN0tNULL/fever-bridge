@@ -1,0 +1,51 @@
+name: Zaobao Direct Smoke
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  production-smoke:
+    runs-on: ubuntu-latest
+    env:
+      BASE_URL: https://fever-bridge.onrender.com
+      RSS_TOKEN: ${{ secrets.RENDER_RSS_TOKEN }}
+    steps:
+      - name: Verify RSS test secret
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RSS_TOKEN"
+
+      - name: Wait for direct Zaobao feed
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 48); do
+            status=$(curl -sS -o /tmp/zaobao.xml -w '%{http_code}' --max-time 45 \
+              "$BASE_URL/rss/$RSS_TOKEN/zaobao.xml" || true)
+            if [ "$status" = "200" ]; then
+              if python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('/tmp/zaobao.xml').getroot()
+          channel = root.find('channel')
+          assert channel is not None
+          items = channel.findall('item')
+          assert items, 'Zaobao feed contains no items'
+          links = [(item.findtext('link') or '') for item in items]
+          assert all(('zaobao.com' in x) for x in links[:10]), links[:10]
+          print(f'Zaobao direct production RSS OK: {len(items)} item(s)')
+          PY
+              then
+                exit 0
+              fi
+            fi
+            echo "Zaobao direct feed not ready yet (attempt $i, status=$status)"
+            sleep 5
+          done
+          echo "Zaobao direct production RSS did not become healthy"
+          exit 1
