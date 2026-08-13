@@ -1,7 +1,17 @@
 sources:
-  - id: go-blog
-    title: The Go Blog
-    url: https://go.dev/blog/feed.atom
-    group: Subscriptions
+  - id: "go-blog"
+    title: "The Go Blog"
+    url: "https://go.dev/blog/feed.atom"
+    group: "Subscriptions"
     full_text: false
     selector: ""
+    plugin: ""
+    bilingual: false
+  - id: "reuters-china"
+    title: "Reuters China / 路透中国"
+    url: "https://www.reuters.com/world/china/"
+    group: "News"
+    full_text: false
+    selector: ""
+    plugin: "reuters-radar"
+    bilingual: true
