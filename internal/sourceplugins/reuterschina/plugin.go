@@ -10,6 +10,7 @@ import (
 	"github.com/nameN0tNULL/fever-bridge/internal/feed"
 	"github.com/nameN0tNULL/fever-bridge/internal/sourceplugins"
 	_ "github.com/nameN0tNULL/fever-bridge/internal/sourceplugins/reutersradar"
+	_ "github.com/nameN0tNULL/fever-bridge/internal/sourceplugins/zaobaorealtime"
 )
 
 // Plugin adapts an operator-provided Reuters-authorized RSS/Atom source into
