@@ -26,20 +26,55 @@ jobs:
     runs-on: ubuntu-latest
     env:
       BASE_URL: https://fever-bridge.onrender.com
+      FEVER_USERNAME: ${{ secrets.RENDER_FEVER_USERNAME }}
+      FEVER_PASSWORD: ${{ secrets.RENDER_FEVER_PASSWORD }}
+      RSS_TOKEN: ${{ secrets.RENDER_RSS_TOKEN }}
     steps:
-      - name: Wait for Render health endpoint
+      - name: Verify test secrets are configured
         shell: bash
         run: |
           set -euo pipefail
-          for i in $(seq 1 36); do
-            if body=$(curl -fsS --max-time 20 "$BASE_URL/healthz" 2>/dev/null) && [ "$body" = "ok" ]; then
-              echo "healthz OK"
-              exit 0
+          test -n "$FEVER_USERNAME"
+          test -n "$FEVER_PASSWORD"
+          test -n "$RSS_TOKEN"
+          echo "Integration secrets are configured"
+
+      - name: Wait for Render deployment and verify authenticated Fever feeds
+        shell: bash
+        run: |
+          set -euo pipefail
+          API_KEY=$(python3 - <<'PY'
+          import hashlib, os
+          raw = f"{os.environ['FEVER_USERNAME']}:{os.environ['FEVER_PASSWORD']}"
+          print(hashlib.md5(raw.encode()).hexdigest())
+          PY
+          )
+
+          for i in $(seq 1 48); do
+            if curl -fsS --max-time 30 -X POST \
+              -H 'Content-Type: application/x-www-form-urlencoded' \
+              --data-urlencode "api_key=$API_KEY" \
+              "$BASE_URL/fever/?api&feeds&groups" -o /tmp/fever-feeds.json 2>/dev/null; then
+              if python3 - <<'PY'
+          import json
+          with open('/tmp/fever-feeds.json', encoding='utf-8') as f:
+              data = json.load(f)
+          assert data.get('api_version') == 3, data
+          assert data.get('auth') == 1, data
+          feeds = data.get('feeds') or []
+          groups = data.get('groups') or []
+          assert any(feed.get('url') == 'https://go.dev/blog/feed.atom' for feed in feeds), feeds
+          assert groups, data
+          print(f"Authenticated Fever OK: {len(feeds)} feed(s), {len(groups)} group(s)")
+          PY
+              then
+                exit 0
+              fi
             fi
-            echo "Render not ready yet (attempt $i)"
+            echo "Render deployment/config not ready yet (attempt $i)"
             sleep 5
           done
-          echo "healthz did not become ready"
+          echo "Render did not expose the expected authenticated feed configuration"
           exit 1
 
       - name: Verify public surface is closed
@@ -48,7 +83,7 @@ jobs:
           set -euo pipefail
           root_status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$BASE_URL/")
           admin_status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$BASE_URL/admin/")
-          rss_status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$BASE_URL/rss/invalid-token/example.xml")
+          rss_status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$BASE_URL/rss/invalid-token/go-blog.xml")
           test "$root_status" = "404"
           test "$admin_status" = "401"
           test "$rss_status" = "404"
@@ -58,14 +93,59 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          response=$(curl -fsS --max-time 20 -X POST \
+          curl -fsS --max-time 20 -X POST \
             -H 'Content-Type: application/x-www-form-urlencoded' \
             --data 'api_key=invalid' \
-            "$BASE_URL/fever/?api")
-          python3 - "$response" <<'PY'
-          import json, sys
-          data = json.loads(sys.argv[1])
+            "$BASE_URL/fever/?api" -o /tmp/fever-invalid.json
+          python3 - <<'PY'
+          import json
+          with open('/tmp/fever-invalid.json', encoding='utf-8') as f:
+              data = json.load(f)
           assert data.get('api_version') == 3, data
           assert data.get('auth') == 0, data
           print('Fever invalid-key rejection OK')
+          PY
+
+      - name: Verify Fever pulls real items
+        shell: bash
+        run: |
+          set -euo pipefail
+          API_KEY=$(python3 - <<'PY'
+          import hashlib, os
+          raw = f"{os.environ['FEVER_USERNAME']}:{os.environ['FEVER_PASSWORD']}"
+          print(hashlib.md5(raw.encode()).hexdigest())
+          PY
+          )
+          curl -fsS --max-time 90 -X POST \
+            -H 'Content-Type: application/x-www-form-urlencoded' \
+            --data-urlencode "api_key=$API_KEY" \
+            "$BASE_URL/fever/?api&items" -o /tmp/fever-items.json
+          python3 - <<'PY'
+          import json
+          with open('/tmp/fever-items.json', encoding='utf-8') as f:
+              data = json.load(f)
+          assert data.get('auth') == 1, data
+          items = data.get('items') or []
+          assert items, data
+          assert all(item.get('id') and item.get('title') for item in items), items[:3]
+          print(f"Fever item pull OK: {len(items)} item(s)")
+          PY
+
+      - name: Verify authenticated RSS generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS --max-time 90 \
+            "$BASE_URL/rss/$RSS_TOKEN/go-blog.xml" \
+            -o /tmp/go-blog.xml
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('/tmp/go-blog.xml').getroot()
+          assert root.tag == 'rss', root.tag
+          channel = root.find('channel')
+          assert channel is not None
+          items = channel.findall('item')
+          assert items, 'RSS contains no items'
+          assert all((item.findtext('title') or '').strip() for item in items)
+          print(f"Authenticated RSS OK: {len(items)} item(s)")
           PY
