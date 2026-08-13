@@ -1,4 +1,12 @@
 sources:
+  - id: "cnbeta"
+    title: "cnbeta"
+    url: "http://feeds2.feedburner.com/cnbeta-full"
+    group: "行业资讯"
+    full_text: false
+    selector: ""
+    plugin: ""
+    bilingual: false
   - id: "go-blog"
     title: "The Go Blog"
     url: "https://go.dev/blog/feed.atom"
