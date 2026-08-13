@@ -3,6 +3,7 @@ package sourceplugins
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/nameN0tNULL/fever-bridge/internal/config"
@@ -40,6 +41,17 @@ func Get(id string) (Plugin, bool) {
 	defer mu.RUnlock()
 	p, ok := registry[id]
 	return p, ok
+}
+
+func IDs() []string {
+	mu.RLock()
+	defer mu.RUnlock()
+	out := make([]string, 0, len(registry))
+	for id := range registry {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func Load(ctx context.Context, src config.Source, fetcher Fetcher) (feed.Parsed, error) {
