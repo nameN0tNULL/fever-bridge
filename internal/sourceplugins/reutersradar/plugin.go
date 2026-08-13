@@ -63,12 +63,17 @@ func mergeItems(sourceID string, primary, fallback []feed.Item) []feed.Item {
 }
 
 func itemKey(it feed.Item) string {
-	if u, err := url.Parse(it.URL); err == nil && isReutersHost(u.Hostname()) {
+	// Cross-provider dedupe must use the headline first because Google News
+	// exposes its own redirect URL while GDELT normally exposes reuters.com.
+	if title := normalizeTitle(it.Title); title != "" {
+		return "title:" + title
+	}
+	if u, err := url.Parse(it.URL); err == nil {
 		u.RawQuery = ""
 		u.Fragment = ""
 		return "url:" + strings.TrimRight(strings.ToLower(u.String()), "/")
 	}
-	return "title:" + normalizeTitle(it.Title)
+	return "url:" + strings.ToLower(strings.TrimSpace(it.URL))
 }
 
 func normalizeTitle(s string) string {
