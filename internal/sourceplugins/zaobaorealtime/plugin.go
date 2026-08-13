@@ -303,7 +303,7 @@ func parsePublished(s string) time.Time {
 
 func extractArticleBody(data []byte) string {
 	m := classElementRE.FindSubmatchIndex(data)
-	if m == nil || len(m) < 6 {
+	if m == nil || len(m) < 4 {
 		return ""
 	}
 	tag := strings.ToLower(string(data[m[2]:m[3]]))
