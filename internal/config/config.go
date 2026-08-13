@@ -2,7 +2,9 @@ package config
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -21,18 +23,21 @@ type Config struct {
 	Sources []Source
 }
 
-// LoadYAML parses the deliberately small YAML subset used by config/sources.yaml.
-// It supports a top-level "sources:" list with scalar key/value fields.
 func LoadYAML(path string) (Config, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return Config{}, err
 	}
 	defer f.Close()
+	return ParseYAML(f)
+}
 
+// ParseYAML parses the deliberately small YAML subset used by config/sources.yaml.
+// It supports a top-level "sources:" list with scalar key/value fields.
+func ParseYAML(r io.Reader) (Config, error) {
 	var cfg Config
 	var cur *Source
-	scan := bufio.NewScanner(f)
+	scan := bufio.NewScanner(r)
 	lineNo := 0
 	for scan.Scan() {
 		lineNo++
@@ -81,22 +86,46 @@ func LoadYAML(path string) (Config, error) {
 	if err := scan.Err(); err != nil {
 		return Config{}, err
 	}
-	for i, s := range cfg.Sources {
-		if s.ID == "" || s.URL == "" {
-			return Config{}, fmt.Errorf("source %d requires id and url", i+1)
-		}
-		if s.Title == "" {
-			cfg.Sources[i].Title = s.ID
-		}
-		if s.Group == "" {
-			cfg.Sources[i].Group = "Subscriptions"
-		}
-	}
+	normalize(&cfg)
 	return cfg, nil
 }
 
+func normalize(cfg *Config) {
+	for i := range cfg.Sources {
+		if cfg.Sources[i].Title == "" {
+			cfg.Sources[i].Title = cfg.Sources[i].ID
+		}
+		if cfg.Sources[i].Group == "" {
+			cfg.Sources[i].Group = "Subscriptions"
+		}
+	}
+}
+
+func MarshalYAML(cfg Config) []byte {
+	var b bytes.Buffer
+	b.WriteString("sources:\n")
+	for _, s := range cfg.Sources {
+		fmt.Fprintf(&b, "  - id: %s\n", quote(s.ID))
+		fmt.Fprintf(&b, "    title: %s\n", quote(s.Title))
+		fmt.Fprintf(&b, "    url: %s\n", quote(s.URL))
+		fmt.Fprintf(&b, "    group: %s\n", quote(s.Group))
+		fmt.Fprintf(&b, "    full_text: %t\n", s.FullText)
+		fmt.Fprintf(&b, "    selector: %s\n", quote(s.Selector))
+	}
+	return b.Bytes()
+}
+
+func quote(s string) string {
+	return strconv.Quote(s)
+}
+
 func unquote(s string) string {
-	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		if v, err := strconv.Unquote(s); err == nil {
+			return v
+		}
+	}
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
 		return s[1 : len(s)-1]
 	}
 	return s
