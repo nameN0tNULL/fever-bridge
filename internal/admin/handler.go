@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -58,7 +59,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == "/admin/api/sources":
 		h.listSources(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/admin/api/plugins":
-		jsonResponse(w, map[string]any{"plugins": sourceplugins.IDs(), "translation_configured": false})
+		jsonResponse(w, map[string]any{"plugins": sourceplugins.IDs(), "translation_configured": strings.TrimSpace(os.Getenv("TRANSLATION_WEBHOOK_URL")) != ""})
 	case r.Method == http.MethodPost && r.URL.Path == "/admin/api/probe":
 		h.requireJSON(w, r, h.probe)
 	case r.Method == http.MethodPost && r.URL.Path == "/admin/api/sources":
@@ -229,9 +230,6 @@ func validateSource(src config.Source) error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("url must be an absolute http/https URL")
 	}
-	if src.Group == "" {
-		src.Group = "Subscriptions"
-	}
 	if src.Plugin != "" {
 		if _, ok := sourceplugins.Get(src.Plugin); !ok {
 			return fmt.Errorf("unknown plugin %q", src.Plugin)
@@ -263,8 +261,10 @@ func (h *Handler) probe(w http.ResponseWriter, r *http.Request) {
 	host := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
 	if host == "reuters.com" && strings.HasPrefix(u.Path, "/world/china") {
 		jsonResponse(w, map[string]any{
-			"final_url": req.URL, "plugin_suggestion": "reuters-china", "looks_like_feed": false,
-			"note": "Reuters public full-text scraping is disabled. Configure a Reuters-authorized feed/API via REUTERS_CHINA_AUTHORIZED_FEED_URL.",
+			"final_url": req.URL,
+			"plugin_suggestion": "reuters-radar",
+			"looks_like_feed": false,
+			"note": "Free Reuters Radar mode: GDELT DOC 2.0 is the primary discovery source and Google News RSS is the fallback. It publishes metadata and source links, not mirrored Reuters article bodies.",
 		})
 		return
 	}
