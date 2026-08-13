@@ -71,8 +71,10 @@ func mergeItems(sourceID string, primary, fallback []feed.Item) []feed.Item {
 		}
 		return out[i].Published.Before(out[j].Published)
 	})
-	if len(out) > 75 {
-		out = out[len(out)-75:]
+	// Keep the free, on-demand feed lightweight. The newest 30 items are enough
+	// for a radar feed and avoid translating dozens of stale headlines per cold start.
+	if len(out) > 30 {
+		out = out[len(out)-30:]
 	}
 	return out
 }
