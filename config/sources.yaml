@@ -1,8 +1,7 @@
 sources:
-  # Replace this example with your own feed URL.
-  - id: example
-    title: Example Feed
-    url: https://example.com/feed.xml
+  - id: go-blog
+    title: The Go Blog
+    url: https://go.dev/blog/feed.atom
     group: Subscriptions
-    full_text: true
+    full_text: false
     selector: ""
