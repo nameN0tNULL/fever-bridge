@@ -1,6 +1,9 @@
 const MODEL = '@cf/meta/m2m100-1.2b';
 const FALLBACK_MODEL = '@cf/zai-org/glm-4.7-flash';
 const RETRY_DELAYS_MS = [150, 450];
+const CHUNK_CHARS = 900;
+const CHUNK_CONCURRENCY = 4;
+const MAX_TEXT_CHARS = 48000;
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -19,14 +22,25 @@ function authorized(request, env) {
   return value === ['Bearer', env.WEBHOOK_TOKEN].join(' ');
 }
 
-function htmlToText(input) {
+function decodeNumericEntities(input) {
   return String(input || '')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&#([0-9]+);/g, (_, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    });
+}
+
+function htmlToText(input) {
+  return decodeNumericEntities(String(input || ''))
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/p\s*>/gi, '\n')
-    .replace(/<\/div\s*>/gi, '\n')
-    .replace(/<\/h[1-6]\s*>/gi, '\n')
+    .replace(/<\/(?:p|div|blockquote|li|pre|h[1-6])\s*>/gi, '\n\n')
+    .replace(/<li\b[^>]*>/gi, '• ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
@@ -35,7 +49,7 @@ function htmlToText(input) {
     .replace(/&quot;/gi, '"')
     .replace(/&#39;/gi, "'")
     .replace(/[ \t]+/g, ' ')
-    .replace(/\n\s+/g, '\n')
+    .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -72,6 +86,40 @@ function isQuotaError(error) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function splitLongPart(part, limit) {
+  const out = [];
+  let rest = part.trim();
+  while (rest.length > limit) {
+    let cut = rest.lastIndexOf('. ', limit);
+    if (cut < Math.floor(limit * 0.55)) cut = rest.lastIndexOf(' ', limit);
+    if (cut < Math.floor(limit * 0.4)) cut = limit;
+    else cut += 1;
+    out.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
+function chunkText(text, limit = CHUNK_CHARS) {
+  const chunks = [];
+  let current = '';
+  const paragraphs = String(text || '').split(/\n{2,}/).map((x) => x.trim()).filter(Boolean);
+  for (const paragraph of paragraphs) {
+    for (const part of splitLongPart(paragraph, limit)) {
+      const candidate = current ? `${current}\n\n${part}` : part;
+      if (candidate.length <= limit) {
+        current = candidate;
+      } else {
+        if (current) chunks.push(current);
+        current = part;
+      }
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
 }
 
 async function primaryTranslate(env, text, sourceLang, targetLang) {
@@ -116,14 +164,14 @@ async function fallbackTranslate(env, text, sourceLang, targetLang) {
       },
     ],
     temperature: 0,
-    max_completion_tokens: 1200,
+    max_completion_tokens: 1800,
   });
   const translated = generatedText(result);
   if (!translated) throw new Error('fallback translation model returned no text');
   return translated;
 }
 
-async function translate(env, text, sourceLang, targetLang) {
+async function translateOne(env, text, sourceLang, targetLang) {
   try {
     return await primaryTranslate(env, text, sourceLang, targetLang);
   } catch (primaryError) {
@@ -136,10 +184,40 @@ async function translate(env, text, sourceLang, targetLang) {
   }
 }
 
+async function translateChunks(env, chunks, sourceLang, targetLang) {
+  const out = new Array(chunks.length);
+  let next = 0;
+  const workers = Math.min(CHUNK_CONCURRENCY, chunks.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (true) {
+      const index = next++;
+      if (index >= chunks.length) return;
+      out[index] = await translateOne(env, chunks[index], sourceLang, targetLang);
+    }
+  }));
+  return out;
+}
+
+function paragraphsHTML(parts, truncated) {
+  const body = parts
+    .map((part) => `<p>${escapeHTML(part).replace(/\n/g, '<br>')}</p>`)
+    .join('');
+  if (!truncated) return body;
+  return body + '<p><small>译文已达到免费翻译单篇长度上限；英文原文仍完整保留。</small></p>';
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === 'GET') {
-      return json({ ok: true, model: MODEL, fallback_model: FALLBACK_MODEL, primary_retries: RETRY_DELAYS_MS.length });
+      return json({
+        ok: true,
+        model: MODEL,
+        fallback_model: FALLBACK_MODEL,
+        primary_retries: RETRY_DELAYS_MS.length,
+        chunk_chars: CHUNK_CHARS,
+        chunk_concurrency: CHUNK_CONCURRENCY,
+        max_text_chars: MAX_TEXT_CHARS,
+      });
     }
     if (request.method !== 'POST') {
       return json({ error: 'method not allowed' }, 405);
@@ -157,14 +235,21 @@ export default {
 
     const sourceLang = normalizeLang(body.source_lang, 'en');
     const targetLang = normalizeLang(body.target_lang, 'zh');
-    const text = body.format === 'html' ? htmlToText(body.text) : String(body.text || '').trim();
+    const text = body.format === 'html' ? htmlToText(body.text) : decodeNumericEntities(String(body.text || '')).trim();
     if (!text) return json({ error: 'text is required' }, 400);
 
-    const limited = text.slice(0, 4000);
+    const truncated = text.length > MAX_TEXT_CHARS;
+    const limited = text.slice(0, MAX_TEXT_CHARS);
+    const chunks = chunkText(limited);
+    if (!chunks.length) return json({ error: 'text is required' }, 400);
 
     try {
-      const translated = await translate(env, limited, sourceLang, targetLang);
-      return json({ text: `<p>${escapeHTML(translated).replace(/\n/g, '<br>')}</p>` });
+      const translated = await translateChunks(env, chunks, sourceLang, targetLang);
+      return json({
+        text: paragraphsHTML(translated, truncated),
+        chunks: chunks.length,
+        truncated,
+      });
     } catch (error) {
       return json({ error: message(error) }, 502);
     }
