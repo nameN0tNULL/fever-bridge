@@ -43,7 +43,7 @@ sources:
     title: "Zaobao China"
     url: "https://www.zaobao.com.sg/realtime/china/"
     group: "Subscriptions"
-    full_text: false
+    full_text: true
     selector: ""
     plugin: "zaobao-realtime"
     bilingual: false
