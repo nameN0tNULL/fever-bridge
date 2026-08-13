@@ -17,3 +17,15 @@ services:
         sync: false
       - key: RSS_TOKEN
         sync: false
+      - key: GITHUB_REPOSITORY
+        value: nameN0tNULL/fever-bridge
+      - key: GITHUB_BRANCH
+        value: main
+      - key: GITHUB_CONFIG_PATH
+        value: config/sources.yaml
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: TRANSLATION_WEBHOOK_URL
+        sync: false
+      - key: TRANSLATION_WEBHOOK_TOKEN
+        sync: false
