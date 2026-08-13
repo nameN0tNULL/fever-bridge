@@ -32,12 +32,12 @@ sources:
     plugin: "reuters-radar"
     bilingual: true
   - id: "ycombinator-news"
-    title: "Y Combinator News"
+    title: "YC News"
     url: "https://news.ycombinator.com/rss"
     group: "Tech"
     full_text: true
     selector: ""
-    plugin: ""
+    plugin: "yc-news-fulltext"
     bilingual: true
   - id: "zaobao"
     title: "Zaobao China"
