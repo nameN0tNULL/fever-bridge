@@ -21,12 +21,12 @@ jobs:
           set -euo pipefail
           test -n "$RSS_TOKEN"
 
-      - name: Wait for direct Zaobao feed
+      - name: Wait for direct Zaobao full-text feed
         shell: bash
         run: |
           set -euo pipefail
           for i in $(seq 1 48); do
-            status=$(curl -sS -o /tmp/zaobao.xml -w '%{http_code}' --max-time 45 \
+            status=$(curl -sS -o /tmp/zaobao.xml -w '%{http_code}' --max-time 60 \
               "$BASE_URL/rss/$RSS_TOKEN/zaobao.xml" || true)
             if [ "$status" = "200" ]; then
               if python3 - <<'PY'
@@ -38,13 +38,16 @@ jobs:
           assert items, 'Zaobao feed contains no items'
           links = [(item.findtext('link') or '') for item in items]
           assert all(('zaobao.com' in x) for x in links[:10]), links[:10]
-          print(f'Zaobao direct production RSS OK: {len(items)} item(s)')
+          descriptions = [(item.findtext('description') or '') for item in items]
+          full = [d for d in descriptions if len(d) >= 400 and '在联合早报阅读' not in d]
+          assert full, [len(d) for d in descriptions[:10]]
+          print(f'Zaobao direct production RSS OK: {len(items)} item(s), {len(full)} full-text item(s)')
           PY
               then
                 exit 0
               fi
             fi
-            echo "Zaobao direct feed not ready yet (attempt $i, status=$status)"
+            echo "Zaobao direct full-text feed not ready yet (attempt $i, status=$status)"
             sleep 5
           done
           echo "Zaobao direct production RSS did not become healthy"
