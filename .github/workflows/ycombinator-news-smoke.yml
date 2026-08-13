@@ -1,0 +1,60 @@
+name: Y Combinator News Smoke
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - config/sources.yaml
+      - internal/app/**
+      - internal/fulltext/**
+      - internal/translation/**
+      - .github/workflows/ycombinator-news-smoke.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  production-smoke:
+    runs-on: ubuntu-latest
+    env:
+      BASE_URL: https://fever-bridge.onrender.com
+      RSS_TOKEN: ${{ secrets.RENDER_RSS_TOKEN }}
+    steps:
+      - name: Verify RSS test secret
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RSS_TOKEN"
+
+      - name: Wait for deployed full-text bilingual feed
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 24); do
+            status=$(curl -sS -o /tmp/feed.xml -w '%{http_code}' --max-time 55 \
+              "$BASE_URL/rss/$RSS_TOKEN/ycombinator-news.xml" || true)
+            if [ "$status" = "200" ]; then
+              if python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('/tmp/feed.xml').getroot()
+          channel = root.find('channel')
+          assert channel is not None
+          items = channel.findall('item')
+          assert items, 'feed contains no items'
+          descriptions = [(it.findtext('description') or '') for it in items]
+          bilingual = [d for d in descriptions if 'feverbridge-bilingual' in d and 'lang="zh-CN"' in d and 'lang="en"' in d]
+          assert bilingual, 'no bilingual item found'
+          long_items = [d for d in bilingual if len(d) >= 1500]
+          assert long_items, f'bilingual output exists but no item looks like extracted full text; lengths={[len(d) for d in bilingual[:5]]}'
+          print(f'production feed OK: {len(items)} items; {len(bilingual)} bilingual; {len(long_items)} full-text-looking')
+          PY
+              then
+                exit 0
+              fi
+            fi
+            echo "feed not ready yet (attempt $i, status=$status)"
+            sleep 10
+          done
+          echo "production full-text bilingual feed did not become healthy"
+          exit 1
