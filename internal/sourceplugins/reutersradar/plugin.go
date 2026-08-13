@@ -16,17 +16,32 @@ import (
 
 type plugin struct{}
 
+type providerResult struct {
+	items []feed.Item
+	err   error
+}
+
 func (plugin) ID() string { return "reuters-radar" }
 
 func init() { sourceplugins.Register(plugin{}) }
 
 func (plugin) Load(ctx context.Context, src config.Source, fetcher sourceplugins.Fetcher) (feed.Parsed, error) {
-	gdeltItems, gdeltErr := loadGDELT(ctx, src, fetcher)
-	googleItems, googleErr := loadGoogleNews(ctx, src, fetcher)
+	gdeltCh := make(chan providerResult, 1)
+	googleCh := make(chan providerResult, 1)
+	go func() {
+		items, err := loadGDELT(ctx, src, fetcher)
+		gdeltCh <- providerResult{items: items, err: err}
+	}()
+	go func() {
+		items, err := loadGoogleNews(ctx, src, fetcher)
+		googleCh <- providerResult{items: items, err: err}
+	}()
 
-	merged := mergeItems(src.ID, gdeltItems, googleItems)
+	gdelt := <-gdeltCh
+	google := <-googleCh
+	merged := mergeItems(src.ID, gdelt.items, google.items)
 	if len(merged) == 0 {
-		return feed.Parsed{}, fmt.Errorf("Reuters Radar unavailable: GDELT: %v; Google News: %v", gdeltErr, googleErr)
+		return feed.Parsed{}, fmt.Errorf("Reuters Radar unavailable: GDELT: %v; Google News: %v", gdelt.err, google.err)
 	}
 	return feed.Parsed{Title: src.Title, SiteURL: src.URL, Items: merged}, nil
 }
