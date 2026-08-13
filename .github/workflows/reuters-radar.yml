@@ -14,6 +14,7 @@ jobs:
     env:
       BASE_URL: https://fever-bridge.onrender.com
       RSS_TOKEN: ${{ secrets.RENDER_RSS_TOKEN }}
+      TRANSLATOR_URL: https://feverbridge-translator.feverbridge-translator001.workers.dev/
     steps:
       - name: Verify RSS test secret
         shell: bash
@@ -21,12 +22,26 @@ jobs:
           set -euo pipefail
           test -n "$RSS_TOKEN"
 
-      - name: Wait for Reuters Radar deployment and fetch RSS
+      - name: Verify translator health
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS --max-time 30 "$TRANSLATOR_URL" -o /tmp/translator.json
+          python3 - <<'PY'
+          import json
+          with open('/tmp/translator.json', encoding='utf-8') as f:
+              data = json.load(f)
+          assert data.get('ok') is True, data
+          assert data.get('model') == '@cf/meta/m2m100-1.2b', data
+          print('Cloudflare translator health OK')
+          PY
+
+      - name: Wait for Reuters Radar deployment and verify bilingual RSS
         shell: bash
         run: |
           set -euo pipefail
           for i in $(seq 1 48); do
-            status=$(curl -sS -o /tmp/reuters.xml -w '%{http_code}' --max-time 45 \
+            status=$(curl -sS -o /tmp/reuters.xml -w '%{http_code}' --max-time 90 \
               "$BASE_URL/rss/$RSS_TOKEN/reuters-china.xml" || true)
             if [ "$status" = "200" ]; then
               if python3 - <<'PY'
@@ -38,14 +53,17 @@ jobs:
           assert items, 'Reuters Radar contains no items'
           links = [(item.findtext('link') or '') for item in items]
           assert any(('reuters.com' in x) or ('news.google.com' in x) for x in links), links[:5]
-          print(f'Reuters Radar production RSS OK: {len(items)} item(s)')
+          descriptions = [(item.findtext('description') or '') for item in items]
+          bilingual = [d for d in descriptions if 'feverbridge-bilingual' in d and 'lang="zh-CN"' in d and 'lang="en"' in d]
+          assert bilingual, 'Reuters Radar is healthy but bilingual translation is not present in item descriptions'
+          print(f'Reuters Radar bilingual production RSS OK: {len(items)} item(s), {len(bilingual)} bilingual item(s)')
           PY
               then
                 exit 0
               fi
             fi
-            echo "Reuters Radar not ready yet (attempt $i, status=$status)"
+            echo "Reuters bilingual RSS not ready yet (attempt $i, status=$status)"
             sleep 5
           done
-          echo "Reuters Radar production RSS did not become healthy"
+          echo "Reuters Radar production RSS did not become bilingual and healthy"
           exit 1
