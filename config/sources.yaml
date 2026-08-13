@@ -39,3 +39,11 @@ sources:
     selector: ""
     plugin: ""
     bilingual: true
+  - id: "zaobao"
+    title: "zaobao"
+    url: "https://rsshub.app/zaobao/realtime/china"
+    group: "Subscriptions"
+    full_text: false
+    selector: ""
+    plugin: ""
+    bilingual: false
