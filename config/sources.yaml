@@ -15,6 +15,14 @@ sources:
     selector: ""
     plugin: ""
     bilingual: false
+  - id: "ycombinator-news"
+    title: "Y Combinator News"
+    url: "https://news.ycombinator.com/rss"
+    group: "Tech"
+    full_text: true
+    selector: ""
+    plugin: ""
+    bilingual: true
   - id: "reuters-china"
     title: "Reuters China / 路透中国"
     url: "https://www.reuters.com/world/china/"
