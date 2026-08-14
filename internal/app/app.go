@@ -21,7 +21,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nameN0tNULL/fever-bridge/internal/catalog"
 	"github.com/nameN0tNULL/fever-bridge/internal/config"
+	"github.com/nameN0tNULL/fever-bridge/internal/database"
 	"github.com/nameN0tNULL/fever-bridge/internal/feed"
 	"github.com/nameN0tNULL/fever-bridge/internal/fetch"
 	"github.com/nameN0tNULL/fever-bridge/internal/fulltext"
@@ -40,7 +42,8 @@ type cached struct {
 }
 
 type Server struct {
-	cfg                                                  config.Config
+	catalog                                              *catalog.Catalog
+	db                                                   *database.Store
 	fetch                                                *fetch.Client
 	translator                                           translation.Translator
 	gemini                                               *translation.Gemini
@@ -50,9 +53,13 @@ type Server struct {
 	cache                                                map[string]cached
 }
 
-func New(cfg config.Config) (*Server, error) {
+func New(cat *catalog.Catalog, db *database.Store) (*Server, error) {
+	if cat == nil {
+		return nil, fmt.Errorf("source catalog is required")
+	}
 	s := &Server{
-		cfg:        cfg,
+		catalog:    cat,
+		db:         db,
 		fetch:      fetch.New(),
 		translator: translation.FromEnv(),
 		gemini:     translation.GeminiFromEnv(),
@@ -127,7 +134,7 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/admin/api/sources" {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(s.cfg.Sources)
+		json.NewEncoder(w).Encode(s.catalog.Config().Sources)
 		return
 	}
 	if r.URL.Path == "/admin/api/probe" && r.Method == http.MethodPost {
@@ -203,16 +210,18 @@ func boolInt(v bool) int {
 }
 
 func (s *Server) feverFeeds() []map[string]any {
-	out := make([]map[string]any, 0, len(s.cfg.Sources))
-	for _, src := range s.cfg.Sources {
+	cfg := s.catalog.Config()
+	out := make([]map[string]any, 0, len(cfg.Sources))
+	for _, src := range cfg.Sources {
 		out = append(out, map[string]any{"id": feed.StableFeedID(src.ID), "favicon_id": 0, "title": src.Title, "url": src.URL, "site_url": src.URL, "is_spark": 0, "last_updated_on_time": time.Now().Unix()})
 	}
 	return out
 }
 
 func (s *Server) groups() ([]map[string]any, []map[string]any) {
+	cfg := s.catalog.Config()
 	m := map[string][]string{}
-	for _, src := range s.cfg.Sources {
+	for _, src := range cfg.Sources {
 		id := strconv.FormatInt(feed.StableFeedID(src.ID), 10)
 		m[src.Group] = append(m[src.Group], id)
 	}
@@ -269,7 +278,7 @@ func (s *Server) feverItems(ctx context.Context, q url.Values) ([]map[string]any
 	for _, it := range filtered {
 		content := it.Content
 		src := s.sourceByFeedID(it.FeedID)
-		if src != nil && !src.Bilingual {
+		if src != nil && !src.Bilingual && !src.FullText {
 			content = s.prepareContent(ctx, *src, it, content)
 		}
 		out = append(out, map[string]any{"id": it.ID, "feed_id": it.FeedID, "title": it.Title, "author": it.Author, "html": content, "url": it.URL, "is_saved": 0, "is_read": 0, "created_on_time": it.Published.Unix()})
@@ -289,13 +298,14 @@ func (s *Server) loadSource(ctx context.Context, src config.Source) (feed.Parsed
 }
 
 func (s *Server) loadItems(ctx context.Context) ([]feed.Item, error) {
+	cfg := s.catalog.Config()
 	var all []feed.Item
 	var firstErr error
-	for _, src := range s.cfg.Sources {
+	for _, src := range cfg.Sources {
 		var p feed.Parsed
 		var err error
-		if src.Bilingual {
-			view := s.processedSource(src)
+		if src.Bilingual || src.FullText {
+			view := s.processedSource(ctx, src)
 			if !view.Ready {
 				// The Fever protocol has no processing state. Keep other feeds
 				// available and publish this source once its background job is ready.
@@ -323,7 +333,6 @@ func (s *Server) loadItems(ctx context.Context) ([]feed.Item, error) {
 func (s *Server) prepareContent(ctx context.Context, src config.Source, it feed.Item, content string) string {
 	// Plugin sources are expected to return content from their authorized source.
 	// Never use the public article URL as an implicit full-text fallback for plugins.
-	// Bilingual sources are prepared exclusively by the asynchronous source job.
 	if src.FullText && src.Plugin == "" && it.URL != "" {
 		if data, finalURL, err := s.cachedGet(ctx, it.URL); err == nil {
 			content = fulltext.Extract(data, finalURL)
@@ -333,9 +342,11 @@ func (s *Server) prepareContent(ctx context.Context, src config.Source, it feed.
 }
 
 func (s *Server) sourceByFeedID(id int64) *config.Source {
-	for i := range s.cfg.Sources {
-		if feed.StableFeedID(s.cfg.Sources[i].ID) == id {
-			return &s.cfg.Sources[i]
+	cfg := s.catalog.Config()
+	for i := range cfg.Sources {
+		if feed.StableFeedID(cfg.Sources[i].ID) == id {
+			src := cfg.Sources[i]
+			return &src
 		}
 	}
 	return nil
@@ -348,10 +359,12 @@ func (s *Server) rss(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sourceID := strings.TrimSuffix(parts[2], ".xml")
+	cfg := s.catalog.Config()
 	var src *config.Source
-	for i := range s.cfg.Sources {
-		if s.cfg.Sources[i].ID == sourceID {
-			src = &s.cfg.Sources[i]
+	for i := range cfg.Sources {
+		if cfg.Sources[i].ID == sourceID {
+			copy := cfg.Sources[i]
+			src = &copy
 			break
 		}
 	}
@@ -363,8 +376,8 @@ func (s *Server) rss(w http.ResponseWriter, r *http.Request) {
 	var parsed feed.Parsed
 	var err error
 	processed := false
-	if src.Bilingual {
-		view := s.processedSource(*src)
+	if src.Bilingual || src.FullText {
+		view := s.processedSource(r.Context(), *src)
 		if !view.Ready {
 			s.writeProcessingRSS(w, *src, view)
 			return
