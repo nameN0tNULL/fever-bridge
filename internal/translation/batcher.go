@@ -188,19 +188,26 @@ func (b *BatchCoordinator) executeGroup(requests []batchRequest, indexes []int) 
 	}
 }
 
-// translateMerged keeps the source-level request logically batched, but fans
-// individual documents out to a small worker pool. Each document still uses
-// Gemini's chunk/pack logic, while long feeds no longer wait for every article
-// serially. The small fixed pool also avoids a request storm on the free tier.
+// translateMerged keeps small requests as one true Gemini batch. Once the
+// merged text is larger than a normal Gemini pack, it fans individual
+// documents out to a small worker pool. Each document still uses Gemini's
+// chunk/pack logic, while long feeds no longer wait for every article serially.
 func (b *BatchCoordinator) translateMerged(ctx context.Context, docs []BatchDocument, sourceLang, targetLang string) (map[string]string, error) {
 	if len(docs) == 0 {
 		return map[string]string{}, nil
 	}
+	totalRunes := 0
+	for _, doc := range docs {
+		totalRunes += len([]rune(htmlToPlainText(doc.HTML)))
+	}
+	if totalRunes <= geminiPackRunes {
+		return b.gemini.TranslateBatchHTML(ctx, docs, sourceLang, targetLang)
+	}
+
 	type result struct {
 		translations map[string]string
 		err          error
 	}
-
 	jobs := make(chan BatchDocument)
 	results := make(chan result, len(docs))
 	workers := geminiDocumentWorkers
