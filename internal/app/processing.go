@@ -140,9 +140,16 @@ func cloneParsed(in feed.Parsed) feed.Parsed {
 }
 
 func sourceJobKey(src config.Source) string {
-	fingerprint := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%t\x00%t", src.ID, src.URL, src.Plugin, src.Selector, src.FullText, src.Bilingual)
+	fingerprint := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%t", src.ID, src.URL, src.Plugin, src.FullTextPlugin, src.Selector, src.FullText, src.Bilingual)
 	sum := sha256.Sum256([]byte(fingerprint))
 	return src.ID + ":" + fmt.Sprintf("%x", sum[:8])
+}
+
+func selectedFulltextPlugin(src config.Source) string {
+	if id := strings.TrimSpace(src.FullTextPlugin); id != "" {
+		return id
+	}
+	return fulltext.DefaultPluginID()
 }
 
 func (s *Server) processedSource(ctx context.Context, src config.Source) sourceJobView {
@@ -195,7 +202,7 @@ func (s *Server) buildProcessedSource(ctx context.Context, src config.Source) (f
 		return feed.Parsed{}, err
 	}
 	if src.FullText && src.Plugin == "" {
-		parsed.Items = s.fillFullText(ctx, parsed.Items)
+		parsed.Items = s.fillFullText(ctx, src, parsed.Items)
 	}
 	if src.Bilingual {
 		if err := s.translateBatch(ctx, parsed.Items); err != nil {
@@ -205,11 +212,12 @@ func (s *Server) buildProcessedSource(ctx context.Context, src config.Source) (f
 	return parsed, nil
 }
 
-func (s *Server) fillFullText(ctx context.Context, items []feed.Item) []feed.Item {
+func (s *Server) fillFullText(ctx context.Context, src config.Source, items []feed.Item) []feed.Item {
 	out := append([]feed.Item(nil), items...)
 	if len(items) == 0 {
 		return out
 	}
+	pluginID := selectedFulltextPlugin(src)
 	type result struct {
 		index int
 		item  feed.Item
@@ -229,8 +237,8 @@ func (s *Server) fillFullText(ctx context.Context, items []feed.Item) []feed.Ite
 				it := items[index]
 				if strings.TrimSpace(it.URL) != "" {
 					if data, finalURL, err := s.cachedGet(ctx, it.URL); err == nil {
-						if body := strings.TrimSpace(fulltext.Extract(data, finalURL)); body != "" {
-							it.Content = body
+						if body, extractErr := fulltext.ExtractWith(pluginID, data, finalURL, src.Selector); extractErr == nil && strings.TrimSpace(body) != "" {
+							it.Content = strings.TrimSpace(body)
 						}
 						if finalURL != "" {
 							it.URL = finalURL
@@ -412,7 +420,7 @@ func (s *Server) writeProcessingRSS(w http.ResponseWriter, src config.Source, vi
 			Title:       itemTitle,
 			GUID:        guid,
 			PubDate:     time.Now().UTC().Format(time.RFC1123Z),
-			Description: `<p>` + status + `</p><p>完成后同一个 RSS 地址会自动返回持久化后的加工内容。</p>`,
+			Description: `<p>` + status + `</p><p>完成后同一个 RSS 地址会自动返回加工后的内容。</p>`,
 		}},
 	}}
 	w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
