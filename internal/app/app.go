@@ -170,6 +170,12 @@ func (s *Server) fever(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(out)
 		return
 	}
+
+	stateResponse, markErr := s.applyFeverMark(r.Context(), r.Form)
+	if markErr != nil {
+		out["error"] = feverStateError("write", markErr).Error()
+	}
+
 	if _, ok := r.URL.Query()["groups"]; ok {
 		groups, feedsGroups := s.groups()
 		out["groups"] = groups
@@ -187,11 +193,21 @@ func (s *Server) fever(w http.ResponseWriter, r *http.Request) {
 			out["total_items"] = len(items)
 		}
 	}
-	if _, ok := r.URL.Query()["unread_item_ids"]; ok {
-		out["unread_item_ids"] = ""
+	if _, ok := r.URL.Query()["unread_item_ids"]; ok || stateResponse == "unread" {
+		ids, err := s.feverUnreadItemIDs(r.Context())
+		if err != nil {
+			out["error"] = feverStateError("unread", err).Error()
+		} else {
+			out["unread_item_ids"] = ids
+		}
 	}
-	if _, ok := r.URL.Query()["saved_item_ids"]; ok {
-		out["saved_item_ids"] = ""
+	if _, ok := r.URL.Query()["saved_item_ids"]; ok || stateResponse == "saved" {
+		ids, err := s.feverSavedItemIDs(r.Context())
+		if err != nil {
+			out["error"] = feverStateError("saved", err).Error()
+		} else {
+			out["saved_item_ids"] = ids
+		}
 	}
 	json.NewEncoder(w).Encode(out)
 }
@@ -245,35 +261,20 @@ func (s *Server) feverItems(ctx context.Context, q url.Values) ([]map[string]any
 	if err != nil {
 		return nil, err
 	}
-	since, _ := strconv.ParseInt(q.Get("since_id"), 10, 64)
-	maxID, _ := strconv.ParseInt(q.Get("max_id"), 10, 64)
-	wanted := map[int64]bool{}
-	if ids := q.Get("with_ids"); ids != "" {
-		for _, x := range strings.Split(ids, ",") {
-			if n, e := strconv.ParseInt(strings.TrimSpace(x), 10, 64); e == nil {
-				wanted[n] = true
-			}
+	filtered := filterFeverItems(all, q)
+
+	states := map[int64]database.ItemState{}
+	if s.db != nil && s.db.Enabled() && len(filtered) > 0 {
+		ids := make([]int64, 0, len(filtered))
+		for _, it := range filtered {
+			ids = append(ids, it.ID)
+		}
+		states, err = s.db.ItemStates(ctx, ids)
+		if err != nil {
+			return nil, err
 		}
 	}
-	filtered := make([]feed.Item, 0, len(all))
-	for _, it := range all {
-		if len(wanted) > 0 {
-			if !wanted[it.ID] {
-				continue
-			}
-		} else {
-			if since > 0 && it.ID <= since {
-				continue
-			}
-			if maxID > 0 && it.ID >= maxID {
-				continue
-			}
-		}
-		filtered = append(filtered, it)
-	}
-	if len(wanted) == 0 && len(filtered) > 50 {
-		filtered = filtered[:50]
-	}
+
 	out := make([]map[string]any, 0, len(filtered))
 	for _, it := range filtered {
 		content := it.Content
@@ -281,7 +282,12 @@ func (s *Server) feverItems(ctx context.Context, q url.Values) ([]map[string]any
 		if src != nil && !src.Bilingual && !src.FullText {
 			content = s.prepareContent(ctx, *src, it, content)
 		}
-		out = append(out, map[string]any{"id": it.ID, "feed_id": it.FeedID, "title": it.Title, "author": it.Author, "html": content, "url": it.URL, "is_saved": 0, "is_read": 0, "created_on_time": it.Published.Unix()})
+		st := states[it.ID]
+		out = append(out, map[string]any{
+			"id": it.ID, "feed_id": it.FeedID, "title": it.Title, "author": it.Author,
+			"html": content, "url": it.URL, "is_saved": boolInt(st.IsSaved),
+			"is_read": boolInt(st.IsRead), "created_on_time": it.Published.Unix(),
+		})
 	}
 	return out, nil
 }
@@ -320,6 +326,14 @@ func (s *Server) loadItems(ctx context.Context) ([]feed.Item, error) {
 				firstErr = fmt.Errorf("%s: %w", src.ID, err)
 			}
 			continue
+		}
+		if s.db != nil && s.db.Enabled() {
+			if err := s.db.RememberFeedItems(ctx, src, p); err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s Fever state persistence: %w", src.ID, err)
+				}
+				continue
+			}
 		}
 		all = append(all, p.Items...)
 	}
@@ -446,7 +460,6 @@ func (s *Server) cachedGet(ctx context.Context, u string) ([]byte, string, error
 				delete(s.cache, k)
 			}
 		}
-	}
 	s.cache[u] = cached{data: append([]byte(nil), data...), finalURL: final, expires: now.Add(5 * time.Minute)}
 	s.cacheMu.Unlock()
 	return data, final, nil
