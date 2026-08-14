@@ -6,19 +6,20 @@ import (
 )
 
 type StorageStats struct {
-	DatabaseBytes int64 `json:"database_bytes"`
-	SourcesBytes  int64 `json:"sources_bytes"`
-	StateBytes    int64 `json:"source_state_bytes"`
-	ItemsBytes    int64 `json:"feed_items_bytes"`
+	DatabaseBytes  int64 `json:"database_bytes"`
+	SourcesBytes   int64 `json:"sources_bytes"`
+	StateBytes     int64 `json:"source_state_bytes"`
+	ItemsBytes     int64 `json:"feed_items_bytes"`
 	ItemStateBytes int64 `json:"item_state_bytes"`
-	Sources       int64 `json:"sources"`
-	FeedItems     int64 `json:"feed_items"`
-	ItemStates    int64 `json:"item_states"`
+	Sources        int64 `json:"sources"`
+	FeedItems      int64 `json:"feed_items"`
+	ItemStates     int64 `json:"item_states"`
 }
 
 // Prune enforces the storage policy even after long periods without requests.
-// Saved Fever items are exempt from metadata pruning; article bodies are never
-// stored in PostgreSQL in the first place.
+// Unread and saved Fever items are exempt from metadata pruning so a client can
+// refresh without losing items it has not consumed yet. Article bodies are
+// never stored in PostgreSQL in the first place.
 func (s *Store) Prune(ctx context.Context) error {
 	if !s.Enabled() {
 		return nil
@@ -31,9 +32,10 @@ func (s *Store) Prune(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
 		DELETE FROM feed_items f
 		WHERE f.last_seen_at < NOW() - INTERVAL '%d days'
-		AND NOT EXISTS (
+		AND EXISTS (
 			SELECT 1 FROM item_state s
-			WHERE s.source_id=f.source_id AND s.item_id=f.item_id AND s.is_saved=TRUE
+			WHERE s.source_id=f.source_id AND s.item_id=f.item_id
+			AND s.is_read=TRUE AND s.is_saved=FALSE
 		)`, itemRetentionDays)); err != nil {
 		return err
 	}
@@ -42,10 +44,8 @@ func (s *Store) Prune(ctx context.Context) error {
 			SELECT f.source_id,f.item_id,
 				ROW_NUMBER() OVER (PARTITION BY f.source_id ORDER BY f.published_at DESC,f.item_id DESC) AS rn
 			FROM feed_items f
-			WHERE NOT EXISTS (
-				SELECT 1 FROM item_state s
-				WHERE s.source_id=f.source_id AND s.item_id=f.item_id AND s.is_saved=TRUE
-			)
+			JOIN item_state s ON s.source_id=f.source_id AND s.item_id=f.item_id
+			WHERE s.is_read=TRUE AND s.is_saved=FALSE
 		)
 		DELETE FROM feed_items f USING ranked r
 		WHERE f.source_id=r.source_id AND f.item_id=r.item_id AND r.rn > %d`, maxItemsPerSource)); err != nil {
