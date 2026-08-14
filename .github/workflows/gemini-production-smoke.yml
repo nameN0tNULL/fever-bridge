@@ -37,7 +37,7 @@ jobs:
             label="$3"
             saw_processing=0
 
-            for i in $(seq 1 48); do
+            for i in $(seq 1 72); do
               status=$(curl -sS -D "/tmp/${source_id}.headers" -o "/tmp/${source_id}.xml" -w '%{http_code}' --max-time 35 \
                 "$BASE_URL/rss/$RSS_TOKEN/${source_id}.xml" || true)
 
@@ -66,11 +66,16 @@ jobs:
               raise SystemExit(0)
 
           guids = [(it.findtext('guid') or '') for it in items]
+          descriptions = [(it.findtext('description') or '') for it in items]
+          if any(g.startswith('feverbridge-failed:' + source_id) for g in guids):
+              detail = next((d for d in descriptions if d), 'unknown async processing error')
+              detail = re.sub(r'\s+', ' ', detail)
+              print('FAILED|' + detail[:900])
+              raise SystemExit(0)
           if any(g.startswith('feverbridge-processing:' + source_id) for g in guids):
               print('PROCESSING')
               raise SystemExit(0)
 
-          descriptions = [(it.findtext('description') or '') for it in items]
           bilingual = [
               d for d in descriptions
               if len(d) >= min_len
@@ -90,6 +95,10 @@ jobs:
               if [ "$result" = "READY" ]; then
                 echo "$label READY with full-text bilingual content (attempt $i)"
                 return 0
+              fi
+              if [[ "$result" == FAILED\|* ]]; then
+                echo "$label async job FAILED: ${result#FAILED|}"
+                return 1
               fi
               if [ "$result" = "PROCESSING" ]; then
                 saw_processing=1
