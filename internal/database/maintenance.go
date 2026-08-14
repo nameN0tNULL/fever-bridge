@@ -51,9 +51,7 @@ func (s *Store) Prune(ctx context.Context) error {
 		WHERE f.source_id=r.source_id AND f.item_id=r.item_id AND r.rn > %d`, maxItemsPerSource)); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
-		DELETE FROM item_state
-		WHERE is_saved=FALSE AND updated_at < NOW() - INTERVAL '%d days'`, readStateRetentionDays)); err != nil {
+	if err := pruneOldItemStates(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit()
