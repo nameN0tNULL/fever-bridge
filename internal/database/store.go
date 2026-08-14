@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	itemRetentionDays = 14
-	maxItemsPerSource = 120
-	maxStoredError    = 1000
+	itemRetentionDays      = 14
+	maxItemsPerSource      = 120
+	readStateRetentionDays = 90
+	maxStoredError         = 1000
 )
 
 type Store struct {
@@ -59,6 +60,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open PostgreSQL: %w", err)
 	}
+	// Keep the pool deliberately small for a free PostgreSQL service.
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(2)
 	db.SetConnMaxIdleTime(5 * time.Minute)
@@ -120,10 +122,8 @@ func (s *Store) migrate(ctx context.Context) error {
 			source_id VARCHAR(64) NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
 			item_id BIGINT NOT NULL,
 			feed_id BIGINT NOT NULL,
-			guid VARCHAR(1024) NOT NULL DEFAULT '',
 			url VARCHAR(2048) NOT NULL DEFAULT '',
 			title VARCHAR(512) NOT NULL DEFAULT '',
-			author VARCHAR(256) NOT NULL DEFAULT '',
 			published_at TIMESTAMPTZ NOT NULL,
 			content_hash CHAR(64) NOT NULL DEFAULT '',
 			content_bytes INTEGER NOT NULL DEFAULT 0,
@@ -141,7 +141,11 @@ func (s *Store) migrate(ctx context.Context) error {
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			PRIMARY KEY (source_id, item_id)
 		)`,
+		// Compatibility cleanup for the brief pre-production schema. Full article
+		// bodies, GUID strings and authors are intentionally not retained.
 		`ALTER TABLE feed_items DROP COLUMN IF EXISTS content_html`,
+		`ALTER TABLE feed_items DROP COLUMN IF EXISTS guid`,
+		`ALTER TABLE feed_items DROP COLUMN IF EXISTS author`,
 		`ALTER TABLE feed_items ADD COLUMN IF NOT EXISTS content_hash CHAR(64) NOT NULL DEFAULT ''`,
 		`ALTER TABLE feed_items ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
 		`CREATE INDEX IF NOT EXISTS feed_items_source_published_idx ON feed_items(source_id, published_at DESC, item_id DESC)`,
@@ -314,6 +318,8 @@ func (s *Store) LoadProcessedSource(ctx context.Context, sourceID string) (Proce
 	snap.RetryAt = timeValue(retry)
 	snap.LastError = lastErr
 	snap.Parsed.SiteURL = siteURL
+	// Bodies are intentionally not persisted. A previous successful run is
+	// informational only; after restart the first request rebuilds the content.
 	snap.HasReady = false
 	return snap, nil
 }
@@ -365,15 +371,15 @@ func (s *Store) SaveProcessedSource(ctx context.Context, src config.Source, pars
 		}
 		hash := sha256.Sum256([]byte(it.Content))
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO feed_items(source_id,item_id,feed_id,guid,url,title,author,published_at,content_hash,content_bytes,fulltext_state,translation_state,last_seen_at)
-			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
+			INSERT INTO feed_items(source_id,item_id,feed_id,url,title,published_at,content_hash,content_bytes,fulltext_state,translation_state,last_seen_at)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
 			ON CONFLICT(source_id,item_id) DO UPDATE SET
-				feed_id=EXCLUDED.feed_id,guid=EXCLUDED.guid,url=EXCLUDED.url,title=EXCLUDED.title,
-				author=EXCLUDED.author,published_at=EXCLUDED.published_at,content_hash=EXCLUDED.content_hash,
+				feed_id=EXCLUDED.feed_id,url=EXCLUDED.url,title=EXCLUDED.title,
+				published_at=EXCLUDED.published_at,content_hash=EXCLUDED.content_hash,
 				content_bytes=EXCLUDED.content_bytes,fulltext_state=EXCLUDED.fulltext_state,
 				translation_state=EXCLUDED.translation_state,last_seen_at=NOW()`,
-			src.ID, it.ID, it.FeedID, clip(it.GUID, 1024), clip(it.URL, 2048), clip(it.Title, 512),
-			clip(it.Author, 256), it.Published, hex.EncodeToString(hash[:]), len([]byte(it.Content)), fulltextState, translationState)
+			src.ID, it.ID, it.FeedID, clip(it.URL, 2048), clip(it.Title, 512), it.Published,
+			hex.EncodeToString(hash[:]), len([]byte(it.Content)), fulltextState, translationState)
 		if err != nil {
 			return err
 		}
@@ -391,6 +397,10 @@ func (s *Store) SaveProcessedSource(ctx context.Context, src config.Source, pars
 			AND NOT EXISTS (SELECT 1 FROM item_state s WHERE s.source_id=fi.source_id AND s.item_id=fi.item_id AND s.is_saved=TRUE)
 			ORDER BY fi.published_at DESC,fi.item_id DESC OFFSET $2
 		)`, src.ID, maxItemsPerSource); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		DELETE FROM item_state WHERE is_saved=FALSE AND updated_at < NOW() - INTERVAL '%d days'`, readStateRetentionDays)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -413,15 +423,6 @@ func (s *Store) SetItemState(ctx context.Context, sourceID string, itemID int64,
 		VALUES($1,$2,$3,$4,NOW())
 		ON CONFLICT(source_id,item_id) DO UPDATE SET is_read=EXCLUDED.is_read,is_saved=EXCLUDED.is_saved,updated_at=NOW()`,
 		sourceID, itemID, isRead, isSaved)
-	return err
-}
-
-func (s *Store) PruneItemState(ctx context.Context) error {
-	if !s.Enabled() {
-		return nil
-	}
-	_, err := s.db.ExecContext(ctx, `
-		DELETE FROM item_state WHERE is_saved=FALSE AND is_read=FALSE AND updated_at < NOW() - INTERVAL '30 days'`)
 	return err
 }
 
