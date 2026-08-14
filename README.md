@@ -6,7 +6,7 @@ Current production test instance: `https://fever-bridge.onrender.com`.
 
 ## Current features
 
-- No article database. Upstream/feed/article bodies are kept only in short-lived process memory.
+- No article database. Upstream/feed/article bodies and translation jobs are kept only in process memory.
 - Private Fever API using the Fever MD5 API-key convention.
 - Private RSS endpoints protected by a long opaque token.
 - Password-protected admin UI with feed discovery and source CRUD.
@@ -15,8 +15,11 @@ Current production test instance: `https://fever-bridge.onrender.com`.
 - Best-effort generic full-text extraction for sources where you are allowed to fetch the article page.
 - Source plugin registry for site/provider-specific adapters.
 - Reuters Radar plugin using free GDELT discovery with Google News RSS fallback. It publishes discovery metadata and source links, not mirrored Reuters article bodies.
-- Optional bilingual Chinese/English rendering through a translation webhook.
-- A ready-to-deploy free Cloudflare Workers AI translator under `deploy/cloudflare-translator/`.
+- Asynchronous Chinese/English processing for sources with `bilingual: true`.
+- Gemini standard `generateContent` API as the primary batch translator when `GEMINI_API_KEY` is configured.
+- A two-second in-memory aggregation window that can combine simultaneous source translation jobs before Gemini calls are issued.
+- Automatic long-article chunking and structured JSON translation responses.
+- Optional Cloudflare Workers AI and Azure Translator providers as translation fallbacks.
 - SSRF protection for upstream requests.
 - Deterministic feed/item IDs.
 - GitHub Actions unit/build tests plus real Render smoke tests.
@@ -36,8 +39,10 @@ sources:
     full_text: true
     selector: ""
     plugin: ""
-    bilingual: false
+    bilingual: true
 ```
+
+For a normal source with `full_text: true` and `bilingual: true`, FeverBridge fetches the feed, fetches article pages in parallel, detects obvious English content locally, and sends the eligible article texts to the asynchronous translation pipeline.
 
 A plugin source can use the same shape:
 
@@ -52,7 +57,87 @@ A plugin source can use the same shape:
     bilingual: true
 ```
 
-For `reuters-radar`, the `url` is the canonical site URL. The plugin does not scrape that page for article bodies.
+For `reuters-radar`, the `url` is the canonical site URL. The plugin does not scrape Reuters public article bodies. Only the radar metadata is eligible for translation.
+
+## Asynchronous full-text + translation jobs
+
+Bilingual sources are intentionally not translated inside the client HTTP request.
+
+On the first request for a bilingual private RSS source:
+
+1. FeverBridge starts one in-memory source job if one is not already running.
+2. It fetches the source and any permitted full-text article pages.
+3. Eligible English articles are queued for translation.
+4. The HTTP request immediately returns a valid RSS 2.0 feed whose item says `FeverBridge 正在加工`.
+5. The processing response includes `Retry-After: 15` and `Cache-Control: no-store`.
+6. Repeated requests while the same job is running do not start duplicate jobs.
+7. When processing finishes, the same RSS URL returns the normal full-text Chinese/English feed.
+
+Fever clients have no standard processing state. While a bilingual source is still processing, `?items` temporarily omits that source and continues returning ready items from other feeds. Once the job is ready, its items appear normally.
+
+Successful processed sources are kept in memory for ten minutes. When a ready result becomes stale, FeverBridge continues serving that last ready result while refreshing it in the background. A Render process restart simply clears the jobs/cache; no article body is persisted.
+
+### Gemini batching
+
+FeverBridge uses the standard Gemini `generateContent` API rather than Google's separate Batch API.
+
+Within one source job:
+
+- HTML is converted to readable text for translation while the original English HTML stays local for the English half of the final item.
+- Long articles are split into bounded chunks.
+- Chunks are packed into bounded Gemini requests so one huge source cannot rely on a single oversized model response.
+- Gemini is asked for structured JSON containing exact document/chunk IDs and translated text.
+- Missing results can fall back to the configured legacy providers.
+
+Across sources, jobs that reach the translation stage inside a two-second window are merged into one logical Gemini batch before size-based request packing. The merged IDs are namespaced internally and results are routed back to the correct source.
+
+No temporary article file is uploaded or written to disk. The JSON batch exists only in memory and in the Gemini API request.
+
+## Translation provider order
+
+The current order is:
+
+```text
+Gemini standard API
+  -> Cloudflare translation webhook
+  -> Azure Translator (when configured)
+```
+
+Only missing/failed Gemini documents are sent to fallback providers.
+
+Gemini configuration:
+
+```text
+GEMINI_API_KEY=<Google AI Studio API key>
+GEMINI_MODEL=gemini-2.5-flash-lite
+```
+
+`GEMINI_MODEL` is optional; `gemini-2.5-flash-lite` is the default.
+
+Cloudflare fallback configuration:
+
+```text
+TRANSLATION_WEBHOOK_URL=https://...
+TRANSLATION_WEBHOOK_TOKEN=<secret>
+```
+
+Azure fallback configuration:
+
+```text
+AZURE_TRANSLATOR_KEY=<secret>
+AZURE_TRANSLATOR_REGION=<resource region>
+AZURE_TRANSLATOR_ENDPOINT=https://api.cognitive.microsofttranslator.com
+```
+
+If Gemini is unavailable or rate-limited, FeverBridge can continue through the fallback chain. If every configured provider fails, a first-time job stays unavailable and is retried rather than publishing a partially translated source. If an older successful result exists, it remains visible while refresh attempts continue.
+
+The Cloudflare Worker implementation is in:
+
+```text
+deploy/cloudflare-translator/
+```
+
+Its deployment instructions are in `deploy/cloudflare-translator/README.md`.
 
 ## Reuters Radar
 
@@ -79,6 +164,15 @@ RSS_TOKEN=<random string at least 24 chars>
 ```
 
 `PORT` is supplied by Render. `CONFIG_PATH` defaults to `config/sources.yaml`.
+
+For Gemini batch translation add:
+
+```text
+GEMINI_API_KEY=<Google AI Studio API key>
+GEMINI_MODEL=gemini-2.5-flash-lite
+```
+
+Never commit the API key. Put it only in Render Environment.
 
 ## GitHub-backed admin persistence
 
@@ -109,9 +203,9 @@ The admin UI can:
 
 - list configured sources;
 - probe a website and discover RSS/Atom `<link rel="alternate">` feeds;
-- recognize the Reuters China URL and suggest the free `reuters-radar` plugin;
+- recognize supported source-specific plugins;
 - add, edit, and delete sources when GitHub persistence is configured;
-- show whether an optional bilingual translation webhook is configured.
+- configure full-text and bilingual behavior per source.
 
 ## Fever client
 
@@ -139,43 +233,29 @@ https://YOUR-SERVICE.onrender.com/rss/<RSS_TOKEN>/my-blog.xml
 
 Invalid tokens return `404`.
 
-## Optional free Chinese/English translation
-
-FeverBridge accepts an optional translation webhook:
-
-```text
-TRANSLATION_WEBHOOK_URL=https://...
-TRANSLATION_WEBHOOK_TOKEN=<secret>
-```
-
-The repository includes a Cloudflare Workers AI implementation in:
-
-```text
-deploy/cloudflare-translator/
-```
-
-Deployment instructions are in `deploy/cloudflare-translator/README.md`.
-
-The Worker uses `@cf/meta/m2m100-1.2b`. FeverBridge caches successful translations in memory for 12 hours. If the translation service is absent or a translation fails, the feed safely falls back to the original English content.
-
 ## Local run
 
 ```bash
 export ADMIN_PASSWORD='change-me-admin'
 export FEVER_PASSWORD='change-me-fever'
 export RSS_TOKEN='replace-with-a-random-token-at-least-24-chars'
+# Optional:
+# export GEMINI_API_KEY='set-locally-without-committing-it'
 go run ./cmd/server
 ```
 
 Then open `http://localhost:8080/admin/`.
 
-## Security notes
+## Security and privacy notes
 
 - Keep Render HTTPS enabled.
-- Never commit passwords, RSS tokens, GitHub tokens, or translation webhook tokens.
+- Never commit passwords, RSS tokens, GitHub tokens, Gemini API keys, Azure keys, or translation webhook tokens.
 - The upstream fetcher refuses private/link-local/loopback destinations, including redirects.
-- Plugin sources do not implicitly fall back to scraping their public article URLs for full text.
+- Plugin sources do not implicitly fall back to scraping arbitrary public article URLs for full text.
+- Reuters Radar never fetches Reuters public article bodies.
 - Generic HTML extraction remains deliberately lightweight; this is not a browser/Chromium scraper.
+- Article bodies, completed processed feeds, and job state are memory-only and disappear when the process restarts.
+- Translation content is sent to the configured external translation provider. Review that provider's current data-use terms before enabling it for non-public or sensitive content.
 
 ## Render deployment
 
@@ -193,8 +273,12 @@ Optional secrets/features:
 
 ```text
 GITHUB_TOKEN                 # writable admin persistence
-TRANSLATION_WEBHOOK_URL      # bilingual translation
-TRANSLATION_WEBHOOK_TOKEN    # bilingual translation auth
+GEMINI_API_KEY               # primary asynchronous bilingual translation
+TRANSLATION_WEBHOOK_URL      # Cloudflare fallback
+TRANSLATION_WEBHOOK_TOKEN    # Cloudflare fallback auth
+AZURE_TRANSLATOR_KEY         # Azure fallback
+AZURE_TRANSLATOR_REGION      # Azure fallback region
+AZURE_TRANSLATOR_ENDPOINT    # Azure fallback endpoint
 ```
 
 ## Next milestones
