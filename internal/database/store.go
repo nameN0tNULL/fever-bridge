@@ -387,8 +387,7 @@ func (s *Store) SaveProcessedSource(ctx context.Context, src config.Source, pars
 	if err := pruneSourceReadItems(ctx, tx, src.ID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
-		DELETE FROM item_state WHERE is_saved=FALSE AND updated_at < NOW() - INTERVAL '%d days'`, readStateRetentionDays)); err != nil {
+	if err := pruneOldItemStates(ctx, tx); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
