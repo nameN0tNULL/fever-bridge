@@ -57,6 +57,24 @@ func newSourceJobs() *sourceJobs {
 	return &sourceJobs{jobs: map[string]*sourceJob{}}
 }
 
+func (j *sourceJobs) has(key string) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	_, ok := j.jobs[key]
+	return ok
+}
+
+func (j *sourceJobs) seed(key string, entry sourceJob) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if _, exists := j.jobs[key]; exists {
+		return
+	}
+	copy := entry
+	copy.parsed = cloneParsed(entry.parsed)
+	j.jobs[key] = &copy
+}
+
 // getOrStart implements stale-while-revalidate. The first request starts a
 // detached background job and gets a processing response. Once a source has a
 // ready result, readers keep receiving the last ready value while an expired
@@ -116,6 +134,7 @@ func (j *sourceJobs) run(key string, runner func(context.Context) (feed.Parsed, 
 	if err != nil {
 		entry.lastErr = err.Error()
 		if entry.hasReady {
+			// Keep a stale successful result visible and retry refresh soon.
 			entry.state = jobReady
 			entry.readyUntil = now.Add(jobRetryDelay)
 			return
@@ -138,13 +157,63 @@ func cloneParsed(in feed.Parsed) feed.Parsed {
 	return out
 }
 
-func (s *Server) processedSource(src config.Source) sourceJobView {
+func (s *Server) processedSource(ctx context.Context, src config.Source) sourceJobView {
 	if s.jobs == nil {
 		s.jobs = newSourceJobs()
 	}
-	return s.jobs.getOrStart(src.ID, func(ctx context.Context) (feed.Parsed, error) {
-		return s.buildProcessedSource(ctx, src)
+	// Restore the last durable result into the fast in-memory scheduler once per
+	// process. PostgreSQL is authoritative across Render restarts; memory only
+	// coordinates goroutines within the current process.
+	if s.db != nil && s.db.Enabled() && !s.jobs.has(src.ID) {
+		if snap, err := s.db.LoadProcessedSource(ctx, src.ID); err == nil && snap.State != "" {
+			state := sourceJobState(snap.State)
+			switch state {
+			case jobIdle, jobProcessing, jobReady, jobFailed:
+			default:
+				state = jobIdle
+			}
+			if snap.Parsed.Title == "" {
+				snap.Parsed.Title = src.Title
+			}
+			s.jobs.seed(src.ID, sourceJob{
+				state: state, parsed: snap.Parsed, hasReady: snap.HasReady,
+				readyUntil: snap.ReadyUntil, retryAt: snap.RetryAt, lastErr: snap.LastError,
+			})
+		}
+	}
+	return s.jobs.getOrStart(src.ID, func(jobCtx context.Context) (feed.Parsed, error) {
+		if s.db != nil && s.db.Enabled() {
+			persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.db.MarkProcessing(persistCtx, src.ID)
+			cancel()
+		}
+
+		parsed, err := s.buildProcessedSource(jobCtx, src)
+		if err != nil {
+			s.persistJobFailure(src.ID, err)
+			return feed.Parsed{}, err
+		}
+		if s.db != nil && s.db.Enabled() {
+			persistCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			err = s.db.SaveProcessedSource(persistCtx, src, parsed, time.Now().UTC().Add(processedSourceTTL))
+			cancel()
+			if err != nil {
+				err = fmt.Errorf("persist processed source: %w", err)
+				s.persistJobFailure(src.ID, err)
+				return feed.Parsed{}, err
+			}
+		}
+		return parsed, nil
 	})
+}
+
+func (s *Server) persistJobFailure(sourceID string, err error) {
+	if s.db == nil || !s.db.Enabled() || err == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = s.db.MarkFailed(ctx, sourceID, err.Error(), jobRetryDelay)
+	cancel()
 }
 
 func (s *Server) buildProcessedSource(ctx context.Context, src config.Source) (feed.Parsed, error) {
@@ -346,7 +415,10 @@ func (s *Server) writeProcessingRSS(w http.ResponseWriter, src config.Source, vi
 	channelTitle := src.Title + " · 加工中"
 	itemTitle := "FeverBridge 正在加工"
 	guid := "feverbridge-processing:" + src.ID
-	status := "正在抓取全文并生成中文翻译，请稍后刷新。"
+	status := "正在抓取并加工全文，请稍后刷新。"
+	if src.Bilingual {
+		status = "正在抓取全文并生成中文翻译，请稍后刷新。"
+	}
 	retryAfter := "15"
 	if view.State == jobFailed {
 		channelTitle = src.Title + " · 加工失败，等待重试"
@@ -367,7 +439,7 @@ func (s *Server) writeProcessingRSS(w http.ResponseWriter, src config.Source, vi
 			Title:       itemTitle,
 			GUID:        guid,
 			PubDate:     time.Now().UTC().Format(time.RFC1123Z),
-			Description: `<p>` + status + `</p><p>完成后同一个 RSS 地址会自动返回全文中英对照内容。</p>`,
+			Description: `<p>` + status + `</p><p>完成后同一个 RSS 地址会自动返回持久化后的加工内容。</p>`,
 		}},
 	}}
 	w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
