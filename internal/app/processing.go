@@ -116,7 +116,6 @@ func (j *sourceJobs) run(key string, runner func(context.Context) (feed.Parsed, 
 	if err != nil {
 		entry.lastErr = err.Error()
 		if entry.hasReady {
-			// Keep a stale successful result visible and retry refresh soon.
 			entry.state = jobReady
 			entry.readyUntil = now.Add(jobRetryDelay)
 			return
@@ -299,6 +298,7 @@ func (s *Server) translateFallback(ctx context.Context, docs []translation.Batch
 					results <- result{id: doc.ID, text: text}
 				}
 			}
+		}()
 	}
 	go func() {
 		for _, doc := range docs {
