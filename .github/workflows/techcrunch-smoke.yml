@@ -1,0 +1,67 @@
+name: TechCrunch Smoke
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - config/sources.yaml
+      - internal/app/**
+      - internal/fulltext/**
+      - internal/sourceplugins/techcrunch/**
+      - internal/translation/**
+      - .github/workflows/techcrunch-smoke.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  production-smoke:
+    runs-on: ubuntu-latest
+    env:
+      BASE_URL: https://fever-bridge.onrender.com
+      RSS_TOKEN: ${{ secrets.RENDER_RSS_TOKEN }}
+    steps:
+      - name: Verify RSS test secret
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RSS_TOKEN"
+
+      - name: Wait for TechCrunch full-text bilingual feed
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            status=$(curl -sS -o /tmp/techcrunch.xml -w '%{http_code}' --max-time 60 \
+              "$BASE_URL/rss/$RSS_TOKEN/techcrunch.xml" || true)
+            if [ "$status" = "200" ]; then
+              if python3 - <<'PY'
+          import re
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse('/tmp/techcrunch.xml').getroot()
+          channel = root.find('channel')
+          assert channel is not None
+          items = channel.findall('item')
+          assert items, 'TechCrunch feed contains no items'
+          descriptions = [(it.findtext('description') or '') for it in items]
+          bilingual = [d for d in descriptions if 'feverbridge-bilingual' in d and 'lang="zh-CN"' in d and 'lang="en"' in d]
+          assert bilingual, 'no bilingual TechCrunch item found'
+          full = [d for d in bilingual if len(d) >= 1800]
+          assert full, f'no bilingual item looks like full text; lengths={[len(d) for d in bilingual[:5]]}'
+          chinese = [d for d in full if re.search(r'[\u4e00-\u9fff]', d)]
+          assert chinese, 'bilingual wrapper exists but no Chinese translation found'
+          links = [(it.findtext('link') or '') for it in items]
+          assert any('techcrunch.com' in link for link in links), links[:5]
+          print(f'TechCrunch production RSS OK: {len(items)} item(s), {len(bilingual)} bilingual, {len(full)} full-text-looking')
+          PY
+              then
+                exit 0
+              fi
+            fi
+            echo "TechCrunch feed not ready yet (attempt $i, status=$status)"
+            sleep 10
+          done
+          echo "TechCrunch production full-text bilingual feed did not become healthy"
+          exit 1
