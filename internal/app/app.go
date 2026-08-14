@@ -460,6 +460,7 @@ func (s *Server) cachedGet(ctx context.Context, u string) ([]byte, string, error
 				delete(s.cache, k)
 			}
 		}
+	}
 	s.cache[u] = cached{data: append([]byte(nil), data...), finalURL: final, expires: now.Add(5 * time.Minute)}
 	s.cacheMu.Unlock()
 	return data, final, nil
