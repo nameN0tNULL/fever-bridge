@@ -384,19 +384,7 @@ func (s *Store) SaveProcessedSource(ctx context.Context, src config.Source, pars
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
-		DELETE FROM feed_items f
-		WHERE f.source_id=$1 AND f.last_seen_at < NOW() - INTERVAL '%d days'
-		AND NOT EXISTS (SELECT 1 FROM item_state s WHERE s.source_id=f.source_id AND s.item_id=f.item_id AND s.is_saved=TRUE)`, itemRetentionDays), src.ID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM feed_items f WHERE f.source_id=$1 AND f.item_id IN (
-			SELECT fi.item_id FROM feed_items fi
-			WHERE fi.source_id=$1
-			AND NOT EXISTS (SELECT 1 FROM item_state s WHERE s.source_id=fi.source_id AND s.item_id=fi.item_id AND s.is_saved=TRUE)
-			ORDER BY fi.published_at DESC,fi.item_id DESC OFFSET $2
-		)`, src.ID, maxItemsPerSource); err != nil {
+	if err := pruneSourceReadItems(ctx, tx, src.ID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
