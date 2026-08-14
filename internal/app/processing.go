@@ -1,0 +1,357 @@
+package app
+
+import (
+	"context"
+	"encoding/xml"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nameN0tNULL/fever-bridge/internal/config"
+	"github.com/nameN0tNULL/fever-bridge/internal/feed"
+	"github.com/nameN0tNULL/fever-bridge/internal/fulltext"
+	"github.com/nameN0tNULL/fever-bridge/internal/translation"
+)
+
+const (
+	processedSourceTTL = 10 * time.Minute
+	jobRetryDelay      = 20 * time.Second
+	jobTimeout         = 4 * time.Minute
+	fullTextWorkers    = 6
+	fallbackWorkers    = 3
+)
+
+type sourceJobState string
+
+const (
+	jobIdle       sourceJobState = "idle"
+	jobProcessing sourceJobState = "processing"
+	jobReady      sourceJobState = "ready"
+	jobFailed     sourceJobState = "failed"
+)
+
+type sourceJob struct {
+	state      sourceJobState
+	parsed     feed.Parsed
+	hasReady   bool
+	readyUntil time.Time
+	retryAt    time.Time
+	lastErr    string
+}
+
+type sourceJobView struct {
+	Parsed  feed.Parsed
+	Ready   bool
+	State   sourceJobState
+	LastErr string
+}
+
+type sourceJobs struct {
+	mu   sync.Mutex
+	jobs map[string]*sourceJob
+}
+
+func newSourceJobs() *sourceJobs {
+	return &sourceJobs{jobs: map[string]*sourceJob{}}
+}
+
+// getOrStart implements stale-while-revalidate. The first request starts a
+// detached background job and gets a processing response. Once a source has a
+// ready result, readers keep receiving the last ready value while an expired
+// value refreshes in the background.
+func (j *sourceJobs) getOrStart(key string, runner func(context.Context) (feed.Parsed, error)) sourceJobView {
+	now := time.Now()
+	j.mu.Lock()
+	entry := j.jobs[key]
+	if entry == nil {
+		entry = &sourceJob{state: jobIdle}
+		j.jobs[key] = entry
+	}
+
+	if entry.hasReady {
+		view := sourceJobView{Parsed: cloneParsed(entry.parsed), Ready: true, State: entry.state, LastErr: entry.lastErr}
+		if now.Before(entry.readyUntil) || entry.state == jobProcessing {
+			j.mu.Unlock()
+			return view
+		}
+		entry.state = jobProcessing
+		j.mu.Unlock()
+		go j.run(key, runner)
+		return view
+	}
+
+	if entry.state == jobProcessing {
+		view := sourceJobView{Ready: false, State: entry.state, LastErr: entry.lastErr}
+		j.mu.Unlock()
+		return view
+	}
+	if entry.state == jobFailed && now.Before(entry.retryAt) {
+		view := sourceJobView{Ready: false, State: entry.state, LastErr: entry.lastErr}
+		j.mu.Unlock()
+		return view
+	}
+
+	entry.state = jobProcessing
+	view := sourceJobView{Ready: false, State: jobProcessing, LastErr: entry.lastErr}
+	j.mu.Unlock()
+	go j.run(key, runner)
+	return view
+}
+
+func (j *sourceJobs) run(key string, runner func(context.Context) (feed.Parsed, error)) {
+	ctx, cancel := context.WithTimeout(context.Background(), jobTimeout)
+	defer cancel()
+	parsed, err := runner(ctx)
+	now := time.Now()
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	entry := j.jobs[key]
+	if entry == nil {
+		entry = &sourceJob{}
+		j.jobs[key] = entry
+	}
+	if err != nil {
+		entry.lastErr = err.Error()
+		if entry.hasReady {
+			// Keep a stale successful result visible and retry refresh soon.
+			entry.state = jobReady
+			entry.readyUntil = now.Add(jobRetryDelay)
+			return
+		}
+		entry.state = jobFailed
+		entry.retryAt = now.Add(jobRetryDelay)
+		return
+	}
+	entry.parsed = cloneParsed(parsed)
+	entry.hasReady = true
+	entry.state = jobReady
+	entry.readyUntil = now.Add(processedSourceTTL)
+	entry.retryAt = time.Time{}
+	entry.lastErr = ""
+}
+
+func cloneParsed(in feed.Parsed) feed.Parsed {
+	out := in
+	out.Items = append([]feed.Item(nil), in.Items...)
+	return out
+}
+
+func (s *Server) processedSource(src config.Source) sourceJobView {
+	if s.jobs == nil {
+		s.jobs = newSourceJobs()
+	}
+	return s.jobs.getOrStart(src.ID, func(ctx context.Context) (feed.Parsed, error) {
+		return s.buildProcessedSource(ctx, src)
+	})
+}
+
+func (s *Server) buildProcessedSource(ctx context.Context, src config.Source) (feed.Parsed, error) {
+	parsed, err := s.loadSource(ctx, src)
+	if err != nil {
+		return feed.Parsed{}, err
+	}
+	if src.FullText && src.Plugin == "" {
+		parsed.Items = s.fillFullText(ctx, parsed.Items)
+	}
+	if src.Bilingual {
+		if err := s.translateBatch(ctx, parsed.Items); err != nil {
+			return feed.Parsed{}, err
+		}
+	}
+	return parsed, nil
+}
+
+func (s *Server) fillFullText(ctx context.Context, items []feed.Item) []feed.Item {
+	out := append([]feed.Item(nil), items...)
+	if len(items) == 0 {
+		return out
+	}
+	type result struct {
+		index int
+		item  feed.Item
+	}
+	jobs := make(chan int)
+	results := make(chan result, len(items))
+	workers := fullTextWorkers
+	if len(items) < workers {
+		workers = len(items)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for index := range jobs {
+				it := items[index]
+				if strings.TrimSpace(it.URL) != "" {
+					if data, finalURL, err := s.cachedGet(ctx, it.URL); err == nil {
+						if body := strings.TrimSpace(fulltext.Extract(data, finalURL)); body != "" {
+							it.Content = body
+						}
+						if finalURL != "" {
+							it.URL = finalURL
+						}
+					}
+				}
+				results <- result{index: index, item: it}
+			}
+		}()
+	}
+	go func() {
+		for i := range items {
+			jobs <- i
+		}
+		close(jobs)
+		wg.Wait()
+		close(results)
+	}()
+	for r := range results {
+		out[r.index] = r.item
+	}
+	return out
+}
+
+func (s *Server) translateBatch(ctx context.Context, items []feed.Item) error {
+	docs := make([]translation.BatchDocument, 0, len(items))
+	indexes := map[string]int{}
+	for i, it := range items {
+		if strings.TrimSpace(it.Content) == "" || !translation.LooksEnglishHTML(it.Content) {
+			continue
+		}
+		id := fmt.Sprintf("%d-%d", it.ID, i)
+		docs = append(docs, translation.BatchDocument{ID: id, HTML: it.Content})
+		indexes[id] = i
+	}
+	if len(docs) == 0 {
+		return nil
+	}
+
+	translated := map[string]string{}
+	var geminiErr error
+	if s.gemini != nil {
+		var got map[string]string
+		got, geminiErr = s.gemini.TranslateBatchHTML(ctx, docs, "en", "zh-CN")
+		for id, text := range got {
+			translated[id] = text
+		}
+	} else {
+		geminiErr = fmt.Errorf("Gemini API key is not configured")
+	}
+
+	missing := make([]translation.BatchDocument, 0)
+	for _, doc := range docs {
+		if strings.TrimSpace(translated[doc.ID]) == "" {
+			missing = append(missing, doc)
+		}
+	}
+	if len(missing) > 0 && s.translator != nil {
+		fallback := s.translateFallback(ctx, missing)
+		for id, text := range fallback {
+			translated[id] = text
+		}
+	}
+
+	var stillMissing []string
+	for _, doc := range docs {
+		text := strings.TrimSpace(translated[doc.ID])
+		if text == "" {
+			stillMissing = append(stillMissing, doc.ID)
+			continue
+		}
+		i := indexes[doc.ID]
+		items[i].Content = translation.BilingualHTML(text, items[i].Content)
+	}
+	if len(stillMissing) > 0 {
+		if geminiErr != nil {
+			return fmt.Errorf("translation batch incomplete (%d/%d missing); Gemini: %w", len(stillMissing), len(docs), geminiErr)
+		}
+		return fmt.Errorf("translation batch incomplete: %d/%d document(s) missing", len(stillMissing), len(docs))
+	}
+	return nil
+}
+
+func (s *Server) translateFallback(ctx context.Context, docs []translation.BatchDocument) map[string]string {
+	out := map[string]string{}
+	if s.translator == nil || len(docs) == 0 {
+		return out
+	}
+	type result struct {
+		id   string
+		text string
+	}
+	jobs := make(chan translation.BatchDocument)
+	results := make(chan result, len(docs))
+	workers := fallbackWorkers
+	if len(docs) < workers {
+		workers = len(docs)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for doc := range jobs {
+				text, err := s.translator.TranslateHTML(ctx, doc.HTML, "en", "zh-CN")
+				if err == nil && strings.TrimSpace(text) != "" {
+					results <- result{id: doc.ID, text: text}
+				}
+			}
+		}()
+	}
+	go func() {
+		for _, doc := range docs {
+			jobs <- doc
+		}
+		close(jobs)
+		wg.Wait()
+		close(results)
+	}()
+	for r := range results {
+		out[r.id] = r.text
+	}
+	return out
+}
+
+func (s *Server) writeProcessingRSS(w http.ResponseWriter, src config.Source, view sourceJobView) {
+	type item struct {
+		Title       string `xml:"title"`
+		GUID        string `xml:"guid"`
+		PubDate     string `xml:"pubDate"`
+		Description string `xml:"description"`
+	}
+	type channel struct {
+		Title       string `xml:"title"`
+		Link        string `xml:"link"`
+		Description string `xml:"description"`
+		Items       []item `xml:"item"`
+	}
+	type rss struct {
+		XMLName xml.Name `xml:"rss"`
+		Version string   `xml:"version,attr"`
+		Channel channel  `xml:"channel"`
+	}
+	status := "正在抓取全文并生成中文翻译，请稍后刷新。"
+	if view.State == jobFailed {
+		status = "上一次加工未完成，FeverBridge 会自动重试；请稍后刷新。"
+	}
+	doc := rss{Version: "2.0", Channel: channel{
+		Title:       src.Title + " · 加工中",
+		Link:        src.URL,
+		Description: "FeverBridge asynchronous full-text and translation job",
+		Items: []item{{
+			Title:       "FeverBridge 正在加工",
+			GUID:        "feverbridge-processing:" + src.ID,
+			PubDate:     time.Now().UTC().Format(time.RFC1123Z),
+			Description: `<p>` + status + `</p><p>完成后同一个 RSS 地址会自动返回全文中英对照内容。</p>`,
+		}},
+	}}
+	w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", "15")
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte(xml.Header))
+	_ = xml.NewEncoder(w).Encode(doc)
+}
