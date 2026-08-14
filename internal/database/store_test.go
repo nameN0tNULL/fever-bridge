@@ -123,10 +123,8 @@ func TestPostgreSQLPruneKeepsSavedMetadata(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if row.saved {
-			if err := s.SetItemState(ctx, "sample", row.id, true, true); err != nil {
-				t.Fatal(err)
-			}
+		if err := s.SetItemState(ctx, "sample", row.id, true, row.saved); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if err := s.Prune(ctx); err != nil {
