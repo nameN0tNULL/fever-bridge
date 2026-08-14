@@ -233,7 +233,7 @@ func (s *Server) translateBatch(ctx context.Context, items []feed.Item) error {
 	var geminiErr error
 	if s.gemini != nil {
 		var got map[string]string
-		got, geminiErr = s.gemini.TranslateBatchHTML(ctx, docs, "en", "zh-CN")
+		got, geminiErr = translation.TranslateAggregatedBatchHTML(ctx, s.gemini, docs, "en", "zh-CN")
 		for id, text := range got {
 			translated[id] = text
 		}
