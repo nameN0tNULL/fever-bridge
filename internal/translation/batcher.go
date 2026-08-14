@@ -35,36 +35,48 @@ type BatchCoordinator struct {
 	seq    atomic.Uint64
 }
 
-func NewBatchCoordinator(gemini *Gemini) *BatchCoordinator {
+func newBatchCoordinator(gemini *Gemini, window time.Duration) *BatchCoordinator {
 	if gemini == nil {
 		return nil
 	}
-	b := &BatchCoordinator{
-		gemini: gemini,
-		window: defaultAggregationWindow,
-		queue:  make(chan batchRequest, 64),
+	if window <= 0 {
+		window = defaultAggregationWindow
 	}
-	go b.loop()
+	return &BatchCoordinator{gemini: gemini, window: window, queue: make(chan batchRequest, 64)}
+}
+
+func NewBatchCoordinator(gemini *Gemini) *BatchCoordinator {
+	b := newBatchCoordinator(gemini, defaultAggregationWindow)
+	if b != nil {
+		go b.loop()
+	}
 	return b
 }
 
 func newBatchCoordinatorForTest(gemini *Gemini, window time.Duration) *BatchCoordinator {
-	if gemini == nil {
-		return nil
+	b := newBatchCoordinator(gemini, window)
+	if b != nil {
+		go b.loop()
 	}
-	b := &BatchCoordinator{gemini: gemini, window: window, queue: make(chan batchRequest, 64)}
-	go b.loop()
 	return b
 }
 
 // TranslateAggregatedBatchHTML reuses one coordinator for each Gemini client,
 // so independently-started source jobs are eligible for the same 2-second
-// aggregation window.
+// aggregation window. A candidate coordinator is started only if it actually
+// wins LoadOrStore, avoiding a leaked goroutine on every cache hit.
 func TranslateAggregatedBatchHTML(ctx context.Context, gemini *Gemini, docs []BatchDocument, sourceLang, targetLang string) (map[string]string, error) {
 	if gemini == nil {
 		return nil, fmt.Errorf("Gemini API key is not configured")
 	}
-	value, _ := coordinatorByGemini.LoadOrStore(gemini, NewBatchCoordinator(gemini))
+	if value, ok := coordinatorByGemini.Load(gemini); ok {
+		return value.(*BatchCoordinator).TranslateBatchHTML(ctx, docs, sourceLang, targetLang)
+	}
+	candidate := newBatchCoordinator(gemini, defaultAggregationWindow)
+	value, loaded := coordinatorByGemini.LoadOrStore(gemini, candidate)
+	if !loaded {
+		go candidate.loop()
+	}
 	return value.(*BatchCoordinator).TranslateBatchHTML(ctx, docs, sourceLang, targetLang)
 }
 
