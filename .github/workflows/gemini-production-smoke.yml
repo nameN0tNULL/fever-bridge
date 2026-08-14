@@ -1,0 +1,110 @@
+name: Gemini Production Smoke
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/gemini-production-smoke.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  production-smoke:
+    runs-on: ubuntu-latest
+    env:
+      BASE_URL: https://fever-bridge.onrender.com
+      RSS_TOKEN: ${{ secrets.RENDER_RSS_TOKEN }}
+    steps:
+      - name: Verify RSS test secret
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RSS_TOKEN"
+
+      - name: Verify Gemini async bilingual feeds become READY
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          check_feed() {
+            source_id="$1"
+            min_len="$2"
+            label="$3"
+            saw_processing=0
+
+            for i in $(seq 1 36); do
+              status=$(curl -sS -D "/tmp/${source_id}.headers" -o "/tmp/${source_id}.xml" -w '%{http_code}' --max-time 35 \
+                "$BASE_URL/rss/$RSS_TOKEN/${source_id}.xml" || true)
+
+              if [ "$status" != "200" ]; then
+                echo "$label status=$status attempt=$i"
+                head -c 500 "/tmp/${source_id}.xml" || true
+                echo
+                sleep 5
+                continue
+              fi
+
+              result=$(python3 - "$source_id" "$min_len" "/tmp/${source_id}.xml" <<'PY'
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          source_id, min_len, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+          root = ET.parse(path).getroot()
+          channel = root.find('channel')
+          if channel is None:
+              print('NOT_READY')
+              raise SystemExit(0)
+          items = channel.findall('item')
+          if not items:
+              print('NOT_READY')
+              raise SystemExit(0)
+
+          guids = [(it.findtext('guid') or '') for it in items]
+          if any(g.startswith('feverbridge-processing:' + source_id) for g in guids):
+              print('PROCESSING')
+              raise SystemExit(0)
+
+          descriptions = [(it.findtext('description') or '') for it in items]
+          bilingual = [
+              d for d in descriptions
+              if len(d) >= min_len
+              and 'feverbridge-bilingual' in d
+              and 'lang="zh-CN"' in d
+              and 'lang="en"' in d
+              and re.search(r'[\u4e00-\u9fff]', d)
+          ]
+          if not bilingual:
+              print('NOT_READY')
+              raise SystemExit(0)
+
+          print('READY')
+          PY
+              )
+
+              if [ "$result" = "READY" ]; then
+                echo "$label READY with full-text bilingual content (attempt $i)"
+                return 0
+              fi
+              if [ "$result" = "PROCESSING" ]; then
+                saw_processing=1
+                grep -qi '^retry-after: 15' "/tmp/${source_id}.headers" || {
+                  echo "$label processing response missing Retry-After: 15"
+                  cat "/tmp/${source_id}.headers"
+                  return 1
+                }
+                echo "$label PROCESSING (attempt $i)"
+              else
+                echo "$label not READY yet (attempt $i)"
+              fi
+              sleep 5
+            done
+
+            echo "$label did not become READY; saw_processing=$saw_processing"
+            return 1
+          }
+
+          check_feed techcrunch 1800 TechCrunch
+          check_feed ycombinator-news 1200 YC-News
