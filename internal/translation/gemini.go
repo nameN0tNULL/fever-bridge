@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"sort"
@@ -20,6 +21,16 @@ const (
 	geminiPackRunes      = 28000
 	geminiMaxOutputToken = 65536
 )
+
+var geminiRetryDelays = []time.Duration{
+	1 * time.Second,
+	2 * time.Second,
+	4 * time.Second,
+	8 * time.Second,
+	16 * time.Second,
+	32 * time.Second,
+	60 * time.Second,
+}
 
 // BatchDocument is one source article to translate. HTML is converted to
 // readable plain text before being sent to Gemini; the original HTML remains
@@ -195,16 +206,20 @@ func (g *Gemini) translatePack(ctx context.Context, tasks []geminiTask, sourceLa
 	}
 
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; ; attempt++ {
 		result, retry, err := g.doGenerate(ctx, payload, tasks)
 		if err == nil {
 			return result, nil
 		}
 		lastErr = err
-		if !retry || attempt == 2 {
+		if !retry || attempt >= len(geminiRetryDelays) {
 			break
 		}
-		if err := sleepContext(ctx, time.Duration(500*(1<<attempt))*time.Millisecond); err != nil {
+		// Gemini recommends exponential backoff with jitter for transient 429
+		// and 5xx errors. Async source jobs can afford longer waits without
+		// holding the RSS/Fever client request open.
+		delay := geminiRetryDelays[attempt] + time.Duration(rand.IntN(500))*time.Millisecond
+		if err := sleepContext(ctx, delay); err != nil {
 			return nil, err
 		}
 	}
@@ -238,7 +253,7 @@ func (g *Gemini) doGenerate(ctx context.Context, payload []byte, tasks []geminiT
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		retry := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		retry := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 		return nil, retry, fmt.Errorf("Gemini: status %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 
