@@ -65,6 +65,9 @@ func (s *Store) RememberFeedItems(ctx context.Context, src config.Source, parsed
 	if err := pruneSourceReadItems(ctx, tx, src.ID); err != nil {
 		return err
 	}
+	if err := pruneOldItemStates(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -223,4 +226,19 @@ func pruneSourceReadItems(ctx context.Context, tx *sql.Tx, sourceID string) erro
 		return err
 	}
 	return nil
+}
+
+// Old read state is only disposable after its item metadata is gone. Otherwise
+// a long-lived feed entry could become unread again merely because the state's
+// updated_at crossed the retention window.
+func pruneOldItemStates(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		DELETE FROM item_state s
+		WHERE s.is_saved=FALSE
+		AND s.updated_at < NOW() - INTERVAL '%d days'
+		AND NOT EXISTS (
+			SELECT 1 FROM feed_items f
+			WHERE f.source_id=s.source_id AND f.item_id=s.item_id
+		)`, readStateRetentionDays))
+	return err
 }
