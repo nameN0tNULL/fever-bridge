@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nameN0tNULL/fever-bridge/internal/config"
+	"github.com/nameN0tNULL/fever-bridge/internal/translation"
 )
 
 type fakeFetcher struct {
@@ -33,15 +34,19 @@ func TestLoadFetchesArticleFullText(t *testing.T) {
 	article := `<html><body><article><h1>Example</h1><p>` + longText + `</p></article></body></html>`
 	f := fakeFetcher{responses: map[string]string{feedURL: feed, articleURL: article}}
 
-	parsed, err := (plugin{}).Load(context.Background(), config.Source{ID: "techcrunch", Title: "TechCrunch", URL: feedURL, FullText: true}, f)
+	parsed, err := (plugin{translator: translation.Noop{}}).Load(context.Background(), config.Source{ID: "techcrunch", Title: "TechCrunch", URL: feedURL, FullText: true}, f)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(parsed.Items) != 1 {
 		t.Fatalf("got %d items", len(parsed.Items))
 	}
-	if !strings.Contains(parsed.Items[0].Content, "substantive TechCrunch article") {
-		t.Fatalf("full text not extracted: %q", parsed.Items[0].Content)
+	content := parsed.Items[0].Content
+	if !strings.Contains(content, "substantive TechCrunch article") {
+		t.Fatalf("full text not extracted: %q", content)
+	}
+	if !strings.Contains(content, `class="feverbridge-bilingual"`) {
+		t.Fatalf("bilingual wrapper missing: %q", content)
 	}
 }
 
@@ -52,7 +57,7 @@ func TestLoadKeepsFeedFullTextWithoutArticleFetch(t *testing.T) {
 	feed := `<?xml version="1.0"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>TechCrunch</title><item><title>Full</title><link>` + articleURL + `</link><guid>` + articleURL + `</guid><pubDate>Fri, 14 Aug 2026 01:00:00 +0000</pubDate><content:encoded><![CDATA[<p>` + full + `</p>]]></content:encoded></item></channel></rss>`
 	f := fakeFetcher{responses: map[string]string{feedURL: feed}}
 
-	parsed, err := (plugin{}).Load(context.Background(), config.Source{ID: "techcrunch", Title: "TechCrunch", URL: feedURL, FullText: true}, f)
+	parsed, err := (plugin{translator: translation.Noop{}}).Load(context.Background(), config.Source{ID: "techcrunch", Title: "TechCrunch", URL: feedURL, FullText: true}, f)
 	if err != nil {
 		t.Fatal(err)
 	}
