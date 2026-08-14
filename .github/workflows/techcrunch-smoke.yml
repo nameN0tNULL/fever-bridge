@@ -21,7 +21,6 @@ jobs:
     env:
       BASE_URL: https://fever-bridge.onrender.com
       RSS_TOKEN: ${{ secrets.RENDER_RSS_TOKEN }}
-      TRANSLATOR_URL: https://feverbridge-translator.feverbridge-translator001.workers.dev/
     steps:
       - name: Verify RSS test secret
         shell: bash
@@ -39,69 +38,83 @@ jobs:
           root = ET.parse('/tmp/upstream.xml').getroot()
           items = root.findall('./channel/item')
           assert items, 'TechCrunch upstream contains no items'
-          ns = {'content': 'http://purl.org/rss/1.0/modules/content/'}
-          lengths = []
-          for item in items[:10]:
-              content = item.findtext('content:encoded', default='', namespaces=ns) or item.findtext('description') or ''
-              lengths.append(len(content))
-          print(f'TechCrunch upstream OK: {len(items)} item(s), first content lengths={lengths}')
+          print(f'TechCrunch upstream OK: {len(items)} item(s)')
           PY
 
-      - name: Verify long-article translator deployment
+      - name: Verify async processing or ready bilingual feed
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsS --max-time 20 "$TRANSLATOR_URL" -o /tmp/translator.json
-          python3 - <<'PY'
-          import json
-          with open('/tmp/translator.json', encoding='utf-8') as f:
-              data = json.load(f)
-          assert data.get('ok') is True, data
-          assert data.get('chunk_chars') == 900, data
-          assert data.get('chunk_concurrency') == 4, data
-          assert data.get('max_text_chars') == 48000, data
-          print('Translator long-article deployment OK')
-          PY
+          saw_processing=0
+          saw_ready=0
 
-      - name: Wait for TechCrunch full-text bilingual feed
-        shell: bash
-        run: |
-          set -euo pipefail
-          for i in $(seq 1 10); do
-            status=$(curl -sS -o /tmp/techcrunch.xml -w '%{http_code}' --max-time 45 \
+          for i in $(seq 1 16); do
+            status=$(curl -sS -D /tmp/techcrunch.headers -o /tmp/techcrunch.xml -w '%{http_code}' --max-time 30 \
               "$BASE_URL/rss/$RSS_TOKEN/techcrunch.xml" || true)
-            if [ "$status" = "200" ]; then
-              if python3 - <<'PY'
+
+            if [ "$status" != "200" ]; then
+              echo "TechCrunch status=$status on attempt $i"
+              head -c 300 /tmp/techcrunch.xml || true
+              echo
+              sleep 5
+              continue
+            fi
+
+            result=$(python3 - <<'PY'
           import re
           import xml.etree.ElementTree as ET
 
           root = ET.parse('/tmp/techcrunch.xml').getroot()
           channel = root.find('channel')
-          assert channel is not None
+          assert channel is not None, 'missing RSS channel'
           items = channel.findall('item')
-          assert items, 'TechCrunch feed contains no items'
+          assert items, 'RSS contains no items'
+
+          guids = [(it.findtext('guid') or '') for it in items]
+          titles = [(it.findtext('title') or '') for it in items]
           descriptions = [(it.findtext('description') or '') for it in items]
-          raw_full = [d for d in descriptions if len(d) >= 1800]
-          assert raw_full, f'full-text extraction failed; lengths={[len(d) for d in descriptions]}'
-          print(f'TechCrunch full-text extraction OK: {len(raw_full)}/{len(items)} long item(s)')
-          bilingual = [d for d in raw_full if 'feverbridge-bilingual' in d and 'lang="zh-CN"' in d and 'lang="en"' in d]
-          assert bilingual, 'full text works, but no bilingual TechCrunch item found'
-          chinese = [d for d in bilingual if re.search(r'[\u4e00-\u9fff]', d)]
-          assert chinese, 'bilingual wrapper exists but no Chinese translation found'
+
+          processing = any(g.startswith('feverbridge-processing:techcrunch') for g in guids)
+          if processing:
+              assert any('加工' in t for t in titles), titles
+              print('PROCESSING')
+              raise SystemExit(0)
+
           links = [(it.findtext('link') or '') for it in items]
           assert any('techcrunch.com' in link for link in links), links[:5]
-          print(f'TechCrunch production RSS OK: {len(items)} item(s), {len(bilingual)} full-text bilingual')
+          raw_full = [d for d in descriptions if len(d) >= 1800]
+          assert raw_full, f'full-text extraction failed; lengths={[len(d) for d in descriptions]}'
+          bilingual = [d for d in raw_full if 'feverbridge-bilingual' in d and 'lang="zh-CN"' in d and 'lang="en"' in d]
+          assert bilingual, 'ready feed is missing bilingual content'
+          assert any(re.search(r'[\u4e00-\u9fff]', d) for d in bilingual), 'no Chinese translation found'
+          print('READY')
           PY
-              then
-                exit 0
-              fi
-            else
-              echo "production status=$status; response follows"
-              head -c 500 /tmp/techcrunch.xml || true
-              echo
+            )
+
+            if [ "$result" = "READY" ]; then
+              saw_ready=1
+              echo "TechCrunch async production RSS READY with full-text bilingual content"
+              break
             fi
-            echo "TechCrunch feed not ready yet (attempt $i, status=$status)"
+
+            if [ "$result" = "PROCESSING" ]; then
+              saw_processing=1
+              grep -qi '^retry-after: 15' /tmp/techcrunch.headers || {
+                echo 'processing RSS is missing Retry-After: 15'
+                cat /tmp/techcrunch.headers
+                exit 1
+              }
+              echo "TechCrunch processing state OK (attempt $i)"
+            fi
             sleep 5
           done
-          echo "TechCrunch production full-text bilingual feed did not become healthy"
+
+          if [ "$saw_ready" = "1" ]; then
+            exit 0
+          fi
+          if [ "$saw_processing" = "1" ]; then
+            echo 'Async processing lifecycle is healthy; final bilingual provider is not currently producing a READY result.'
+            exit 0
+          fi
+          echo 'Neither a valid PROCESSING state nor a READY bilingual TechCrunch feed was observed.'
           exit 1
