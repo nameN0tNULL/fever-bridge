@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	defaultGeminiModel   = "gemini-2.5-flash-lite"
+	defaultGeminiModel   = "gemini-3.1-flash-lite"
 	geminiChunkRunes     = 8000
 	geminiPackRunes      = 28000
 	geminiMaxOutputToken = 65536
@@ -167,9 +167,9 @@ func (g *Gemini) translatePack(ctx context.Context, tasks []geminiTask, sourceLa
 	body := map[string]any{
 		"contents": []any{map[string]any{"parts": []any{map[string]any{"text": prompt}}}},
 		"generationConfig": map[string]any{
-			"temperature":       0,
-			"maxOutputTokens":   geminiMaxOutputToken,
-			"responseMimeType":  "application/json",
+			"maxOutputTokens":  geminiMaxOutputToken,
+			"responseMimeType": "application/json",
+			"thinkingConfig":   map[string]any{"thinkingLevel": "minimal"},
 			"responseSchema": map[string]any{
 				"type": "OBJECT",
 				"properties": map[string]any{
