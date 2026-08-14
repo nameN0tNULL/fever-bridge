@@ -79,6 +79,10 @@ func joinFeverIDs(ids []int64) string {
 
 func (s *Server) feverUnreadItemIDs(ctx context.Context) (string, error) {
 	if s.db != nil && s.db.Enabled() {
+		// Keep the metadata index warm even when a client asks for unread state
+		// before it asks for ?items. Existing durable state remains usable if an
+		// upstream source is temporarily unavailable, so indexing is best-effort.
+		_, _ = s.loadItems(ctx)
 		ids, err := s.db.UnreadItemIDs(ctx)
 		if err != nil {
 			return "", err
