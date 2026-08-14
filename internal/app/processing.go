@@ -339,6 +339,7 @@ func (s *Server) translateFallback(ctx context.Context, docs []translation.Batch
 				if err == nil && strings.TrimSpace(text) != "" {
 					results <- result{id: doc.ID, text: text}
 				}
+			}
 		}()
 	}
 	go func() {
