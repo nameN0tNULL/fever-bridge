@@ -8,7 +8,10 @@ import (
 	"time"
 )
 
-const defaultAggregationWindow = 2 * time.Second
+const (
+	defaultAggregationWindow = 2 * time.Second
+	geminiDocumentWorkers    = 3
+)
 
 var coordinatorByGemini sync.Map
 
@@ -166,7 +169,7 @@ func (b *BatchCoordinator) executeGroup(requests []batchRequest, indexes []int) 
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	translated, err := b.gemini.TranslateBatchHTML(ctx, merged, requests[indexes[0]].sourceLang, requests[indexes[0]].targetLang)
+	translated, err := b.translateMerged(ctx, merged, requests[indexes[0]].sourceLang, requests[indexes[0]].targetLang)
 	cancel()
 
 	perRequest := make(map[int]map[string]string, len(indexes))
@@ -183,4 +186,66 @@ func (b *BatchCoordinator) executeGroup(requests []batchRequest, indexes []int) 
 	for _, requestIndex := range indexes {
 		requests[requestIndex].response <- batchResponse{translations: perRequest[requestIndex], err: err}
 	}
+}
+
+// translateMerged keeps the source-level request logically batched, but fans
+// individual documents out to a small worker pool. Each document still uses
+// Gemini's chunk/pack logic, while long feeds no longer wait for every article
+// serially. The small fixed pool also avoids a request storm on the free tier.
+func (b *BatchCoordinator) translateMerged(ctx context.Context, docs []BatchDocument, sourceLang, targetLang string) (map[string]string, error) {
+	if len(docs) == 0 {
+		return map[string]string{}, nil
+	}
+	type result struct {
+		translations map[string]string
+		err          error
+	}
+
+	jobs := make(chan BatchDocument)
+	results := make(chan result, len(docs))
+	workers := geminiDocumentWorkers
+	if len(docs) < workers {
+		workers = len(docs)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for doc := range jobs {
+				translated, err := b.gemini.TranslateBatchHTML(ctx, []BatchDocument{doc}, sourceLang, targetLang)
+				results <- result{translations: translated, err: err}
+			}
+		}()
+	}
+	go func() {
+		defer close(results)
+		for _, doc := range docs {
+			select {
+			case jobs <- doc:
+			case <-ctx.Done():
+				close(jobs)
+				wg.Wait()
+				return
+			}
+		}
+		close(jobs)
+		wg.Wait()
+	}()
+
+	out := map[string]string{}
+	var firstErr error
+	for result := range results {
+		for id, text := range result.translations {
+			out[id] = text
+		}
+		if result.err != nil && firstErr == nil {
+			firstErr = result.err
+		}
+	}
+	if firstErr == nil && ctx.Err() != nil {
+		firstErr = ctx.Err()
+	}
+	return out, firstErr
 }
