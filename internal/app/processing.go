@@ -18,7 +18,7 @@ import (
 const (
 	processedSourceTTL = 10 * time.Minute
 	jobRetryDelay      = 20 * time.Second
-	jobTimeout         = 4 * time.Minute
+	jobTimeout         = 12 * time.Minute
 	fullTextWorkers    = 6
 	fallbackWorkers    = 3
 )
@@ -299,7 +299,6 @@ func (s *Server) translateFallback(ctx context.Context, docs []translation.Batch
 					results <- result{id: doc.ID, text: text}
 				}
 			}
-		}()
 	}
 	go func() {
 		for _, doc := range docs {
@@ -313,6 +312,16 @@ func (s *Server) translateFallback(ctx context.Context, docs []translation.Batch
 		out[r.id] = r.text
 	}
 	return out
+}
+
+func safeJobError(value string) string {
+	value = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(value, "\r", " "), "\n", " "))
+	const maxRunes = 600
+	runes := []rune(value)
+	if len(runes) > maxRunes {
+		value = string(runes[:maxRunes]) + "…"
+	}
+	return value
 }
 
 func (s *Server) writeProcessingRSS(w http.ResponseWriter, src config.Source, view sourceJobView) {
@@ -333,24 +342,37 @@ func (s *Server) writeProcessingRSS(w http.ResponseWriter, src config.Source, vi
 		Version string   `xml:"version,attr"`
 		Channel channel  `xml:"channel"`
 	}
+
+	channelTitle := src.Title + " · 加工中"
+	itemTitle := "FeverBridge 正在加工"
+	guid := "feverbridge-processing:" + src.ID
 	status := "正在抓取全文并生成中文翻译，请稍后刷新。"
+	retryAfter := "15"
 	if view.State == jobFailed {
-		status = "上一次加工未完成，FeverBridge 会自动重试；请稍后刷新。"
+		channelTitle = src.Title + " · 加工失败，等待重试"
+		itemTitle = "FeverBridge 加工失败"
+		guid = "feverbridge-failed:" + src.ID
+		retryAfter = "20"
+		status = "上一次加工未完成，FeverBridge 会自动重试。"
+		if detail := safeJobError(view.LastErr); detail != "" {
+			status += " 错误：" + detail
+		}
 	}
+
 	doc := rss{Version: "2.0", Channel: channel{
-		Title:       src.Title + " · 加工中",
+		Title:       channelTitle,
 		Link:        src.URL,
 		Description: "FeverBridge asynchronous full-text and translation job",
 		Items: []item{{
-			Title:       "FeverBridge 正在加工",
-			GUID:        "feverbridge-processing:" + src.ID,
+			Title:       itemTitle,
+			GUID:        guid,
 			PubDate:     time.Now().UTC().Format(time.RFC1123Z),
 			Description: `<p>` + status + `</p><p>完成后同一个 RSS 地址会自动返回全文中英对照内容。</p>`,
 		}},
 	}}
 	w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Retry-After", "15")
+	w.Header().Set("Retry-After", retryAfter)
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte(xml.Header))
 	_ = xml.NewEncoder(w).Encode(doc)
