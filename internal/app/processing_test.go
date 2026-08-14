@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nameN0tNULL/fever-bridge/internal/config"
 	"github.com/nameN0tNULL/fever-bridge/internal/feed"
 )
 
@@ -66,4 +67,31 @@ func TestSourceJobsServeStaleWhileRefreshing(t *testing.T) {
 		t.Fatalf("expected stale ready result, got %#v", view)
 	}
 	close(release)
+}
+
+func TestSourceJobKeyChangesWithProcessingConfiguration(t *testing.T) {
+	base := config.Source{
+		ID:        "source",
+		URL:       "https://example.com/feed.xml",
+		Plugin:    "",
+		Selector:  "article",
+		FullText:  true,
+		Bilingual: true,
+	}
+	if sourceJobKey(base) != sourceJobKey(base) {
+		t.Fatal("same configuration produced unstable job key")
+	}
+
+	variants := []config.Source{
+		func() config.Source { v := base; v.URL = "https://example.com/other.xml"; return v }(),
+		func() config.Source { v := base; v.Plugin = "plugin"; return v }(),
+		func() config.Source { v := base; v.Selector = "main"; return v }(),
+		func() config.Source { v := base; v.FullText = false; return v }(),
+		func() config.Source { v := base; v.Bilingual = false; return v }(),
+	}
+	for _, variant := range variants {
+		if sourceJobKey(base) == sourceJobKey(variant) {
+			t.Fatalf("configuration change did not invalidate job key: %#v", variant)
+		}
+	}
 }
