@@ -2,7 +2,9 @@ package database
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -14,8 +16,9 @@ import (
 )
 
 const (
-	itemRetentionDays = 30
-	maxItemsPerSource = 300
+	itemRetentionDays = 14
+	maxItemsPerSource = 120
+	maxStoredError    = 1000
 )
 
 type Store struct {
@@ -35,6 +38,8 @@ type SourceState struct {
 	ItemCount     int        `json:"item_count"`
 }
 
+// ProcessedSnapshot deliberately contains no article body. PostgreSQL stores
+// only durable status/metadata; Render memory owns full-text and translations.
 type ProcessedSnapshot struct {
 	State         string
 	Parsed        feed.Parsed
@@ -54,9 +59,6 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open PostgreSQL: %w", err)
 	}
-	// Aiven's free PostgreSQL tier has a small connection budget. Keep the app
-	// deliberately conservative and leave ample room for the Aiven console or
-	// a one-off psql session.
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(2)
 	db.SetConnMaxIdleTime(5 * time.Minute)
@@ -89,51 +91,63 @@ func (s *Store) Enabled() bool { return s != nil && s.db != nil }
 func (s *Store) migrate(ctx context.Context) error {
 	statements := []string{
 		`CREATE TABLE IF NOT EXISTS sources (
-			id TEXT PRIMARY KEY,
-			title TEXT NOT NULL,
-			url TEXT NOT NULL,
-			group_name TEXT NOT NULL DEFAULT 'Subscriptions',
+			id VARCHAR(64) PRIMARY KEY,
+			title VARCHAR(512) NOT NULL,
+			url VARCHAR(2048) NOT NULL,
+			group_name VARCHAR(128) NOT NULL DEFAULT 'Subscriptions',
 			full_text BOOLEAN NOT NULL DEFAULT TRUE,
-			selector TEXT NOT NULL DEFAULT '',
-			plugin TEXT NOT NULL DEFAULT '',
+			selector VARCHAR(512) NOT NULL DEFAULT '',
+			plugin VARCHAR(128) NOT NULL DEFAULT '',
 			bilingual BOOLEAN NOT NULL DEFAULT FALSE,
 			enabled BOOLEAN NOT NULL DEFAULT TRUE,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
 		`CREATE TABLE IF NOT EXISTS source_state (
-			source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
-			state TEXT NOT NULL DEFAULT 'idle' CHECK (state IN ('idle','processing','ready','failed')),
-			site_url TEXT NOT NULL DEFAULT '',
+			source_id VARCHAR(64) PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+			state VARCHAR(16) NOT NULL DEFAULT 'idle' CHECK (state IN ('idle','processing','ready','failed')),
+			site_url VARCHAR(2048) NOT NULL DEFAULT '',
 			last_started_at TIMESTAMPTZ,
 			last_success_at TIMESTAMPTZ,
 			last_failure_at TIMESTAMPTZ,
 			retry_at TIMESTAMPTZ,
 			ready_until TIMESTAMPTZ,
-			last_error TEXT NOT NULL DEFAULT '',
+			last_error VARCHAR(1000) NOT NULL DEFAULT '',
 			item_count INTEGER NOT NULL DEFAULT 0,
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
 		`CREATE TABLE IF NOT EXISTS feed_items (
-			source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+			source_id VARCHAR(64) NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
 			item_id BIGINT NOT NULL,
 			feed_id BIGINT NOT NULL,
-			guid TEXT NOT NULL DEFAULT '',
-			url TEXT NOT NULL DEFAULT '',
-			title TEXT NOT NULL DEFAULT '',
-			author TEXT NOT NULL DEFAULT '',
+			guid VARCHAR(1024) NOT NULL DEFAULT '',
+			url VARCHAR(2048) NOT NULL DEFAULT '',
+			title VARCHAR(512) NOT NULL DEFAULT '',
+			author VARCHAR(256) NOT NULL DEFAULT '',
 			published_at TIMESTAMPTZ NOT NULL,
-			content_html TEXT NOT NULL DEFAULT '',
+			content_hash CHAR(64) NOT NULL DEFAULT '',
 			content_bytes INTEGER NOT NULL DEFAULT 0,
-			fulltext_state TEXT NOT NULL DEFAULT 'skipped' CHECK (fulltext_state IN ('pending','ready','skipped','failed')),
-			translation_state TEXT NOT NULL DEFAULT 'skipped' CHECK (translation_state IN ('pending','ready','skipped','failed')),
+			fulltext_state VARCHAR(16) NOT NULL DEFAULT 'skipped' CHECK (fulltext_state IN ('pending','ready','skipped','failed')),
+			translation_state VARCHAR(16) NOT NULL DEFAULT 'skipped' CHECK (translation_state IN ('pending','ready','skipped','failed')),
 			first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (source_id, item_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS item_state (
+			source_id VARCHAR(64) NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+			item_id BIGINT NOT NULL,
+			is_read BOOLEAN NOT NULL DEFAULT FALSE,
+			is_saved BOOLEAN NOT NULL DEFAULT FALSE,
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			PRIMARY KEY (source_id, item_id)
 		)`,
+		`ALTER TABLE feed_items DROP COLUMN IF EXISTS content_html`,
+		`ALTER TABLE feed_items ADD COLUMN IF NOT EXISTS content_hash CHAR(64) NOT NULL DEFAULT ''`,
+		`ALTER TABLE feed_items ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
 		`CREATE INDEX IF NOT EXISTS feed_items_source_published_idx ON feed_items(source_id, published_at DESC, item_id DESC)`,
 		`CREATE INDEX IF NOT EXISTS feed_items_item_id_idx ON feed_items(item_id)`,
 		`CREATE INDEX IF NOT EXISTS source_state_state_idx ON source_state(state, retry_at)`,
+		`CREATE INDEX IF NOT EXISTS item_state_saved_idx ON item_state(is_saved, updated_at DESC) WHERE is_saved=TRUE`,
 	}
 	for _, stmt := range statements {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -150,7 +164,7 @@ func (s *Store) RecoverInterrupted(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE source_state
 		SET state='failed', retry_at=NOW(), last_failure_at=NOW(),
-			last_error=CASE WHEN last_error='' THEN 'processing interrupted by application restart' ELSE last_error END,
+			last_error=CASE WHEN last_error='' THEN 'processing interrupted by application restart' ELSE LEFT(last_error,1000) END,
 			updated_at=NOW()
 		WHERE state='processing'`)
 	if err != nil {
@@ -214,7 +228,8 @@ func (s *Store) ReplaceSources(ctx context.Context, cfg config.Config) error {
 				title=EXCLUDED.title,url=EXCLUDED.url,group_name=EXCLUDED.group_name,
 				full_text=EXCLUDED.full_text,selector=EXCLUDED.selector,plugin=EXCLUDED.plugin,
 				bilingual=EXCLUDED.bilingual,enabled=TRUE,updated_at=NOW()`,
-			src.ID, src.Title, src.URL, src.Group, src.FullText, src.Selector, src.Plugin, src.Bilingual)
+			clip(src.ID, 64), clip(src.Title, 512), clip(src.URL, 2048), clip(src.Group, 128), src.FullText,
+			clip(src.Selector, 512), clip(src.Plugin, 128), src.Bilingual)
 		if err != nil {
 			return err
 		}
@@ -283,11 +298,11 @@ func (s *Store) LoadProcessedSource(ctx context.Context, sourceID string) (Proce
 	}
 	var snap ProcessedSnapshot
 	var siteURL, lastErr string
-	var started, success, retry, ready sql.NullTime
+	var started, retry, ready sql.NullTime
 	err := s.db.QueryRowContext(ctx, `
-		SELECT state,site_url,last_started_at,last_success_at,retry_at,ready_until,last_error
+		SELECT state,site_url,last_started_at,retry_at,ready_until,last_error
 		FROM source_state WHERE source_id=$1`, sourceID).
-		Scan(&snap.State, &siteURL, &started, &success, &retry, &ready, &lastErr)
+		Scan(&snap.State, &siteURL, &started, &retry, &ready, &lastErr)
 	if err == sql.ErrNoRows {
 		return ProcessedSnapshot{}, nil
 	}
@@ -298,26 +313,9 @@ func (s *Store) LoadProcessedSource(ctx context.Context, sourceID string) (Proce
 	snap.ReadyUntil = timeValue(ready)
 	snap.RetryAt = timeValue(retry)
 	snap.LastError = lastErr
-	snap.HasReady = success.Valid
 	snap.Parsed.SiteURL = siteURL
-	if !snap.HasReady {
-		return snap, nil
-	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT item_id,feed_id,title,author,url,guid,content_html,published_at
-		FROM feed_items WHERE source_id=$1 ORDER BY published_at ASC,item_id ASC`, sourceID)
-	if err != nil {
-		return ProcessedSnapshot{}, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var it feed.Item
-		if err := rows.Scan(&it.ID, &it.FeedID, &it.Title, &it.Author, &it.URL, &it.GUID, &it.Content, &it.Published); err != nil {
-			return ProcessedSnapshot{}, err
-		}
-		snap.Parsed.Items = append(snap.Parsed.Items, it)
-	}
-	return snap, rows.Err()
+	snap.HasReady = false
+	return snap, nil
 }
 
 func (s *Store) MarkProcessing(ctx context.Context, sourceID string) error {
@@ -341,10 +339,12 @@ func (s *Store) MarkFailed(ctx context.Context, sourceID, message string, retryD
 	retryAt := time.Now().UTC().Add(retryDelay)
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE source_state SET state='failed',last_failure_at=NOW(),retry_at=$2,last_error=$3,updated_at=NOW()
-		WHERE source_id=$1`, sourceID, retryAt, message)
+		WHERE source_id=$1`, sourceID, retryAt, clip(message, maxStoredError))
 	return err
 }
 
+// SaveProcessedSource persists only metadata and hashes. The article body and
+// translated text remain in Render memory and are never written to PostgreSQL.
 func (s *Store) SaveProcessedSource(ctx context.Context, src config.Source, parsed feed.Parsed, readyUntil time.Time) error {
 	if !s.Enabled() {
 		return nil
@@ -363,26 +363,33 @@ func (s *Store) SaveProcessedSource(ctx context.Context, src config.Source, pars
 		if src.Bilingual && strings.Contains(it.Content, "feverbridge-bilingual") {
 			translationState = "ready"
 		}
+		hash := sha256.Sum256([]byte(it.Content))
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO feed_items(source_id,item_id,feed_id,guid,url,title,author,published_at,content_html,content_bytes,fulltext_state,translation_state,updated_at)
+			INSERT INTO feed_items(source_id,item_id,feed_id,guid,url,title,author,published_at,content_hash,content_bytes,fulltext_state,translation_state,last_seen_at)
 			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
 			ON CONFLICT(source_id,item_id) DO UPDATE SET
 				feed_id=EXCLUDED.feed_id,guid=EXCLUDED.guid,url=EXCLUDED.url,title=EXCLUDED.title,
-				author=EXCLUDED.author,published_at=EXCLUDED.published_at,content_html=EXCLUDED.content_html,
+				author=EXCLUDED.author,published_at=EXCLUDED.published_at,content_hash=EXCLUDED.content_hash,
 				content_bytes=EXCLUDED.content_bytes,fulltext_state=EXCLUDED.fulltext_state,
-				translation_state=EXCLUDED.translation_state,updated_at=NOW()`,
-			src.ID, it.ID, it.FeedID, it.GUID, it.URL, it.Title, it.Author, it.Published, it.Content, len([]byte(it.Content)), fulltextState, translationState)
+				translation_state=EXCLUDED.translation_state,last_seen_at=NOW()`,
+			src.ID, it.ID, it.FeedID, clip(it.GUID, 1024), clip(it.URL, 2048), clip(it.Title, 512),
+			clip(it.Author, 256), it.Published, hex.EncodeToString(hash[:]), len([]byte(it.Content)), fulltextState, translationState)
 		if err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM feed_items WHERE source_id=$1 AND updated_at < NOW() - INTERVAL '%d days'`, itemRetentionDays), src.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		DELETE FROM feed_items f
+		WHERE f.source_id=$1 AND f.last_seen_at < NOW() - INTERVAL '%d days'
+		AND NOT EXISTS (SELECT 1 FROM item_state s WHERE s.source_id=f.source_id AND s.item_id=f.item_id AND s.is_saved=TRUE)`, itemRetentionDays), src.ID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM feed_items WHERE source_id=$1 AND item_id IN (
-			SELECT item_id FROM feed_items WHERE source_id=$1
-			ORDER BY published_at DESC,item_id DESC OFFSET $2
+		DELETE FROM feed_items f WHERE f.source_id=$1 AND f.item_id IN (
+			SELECT fi.item_id FROM feed_items fi
+			WHERE fi.source_id=$1
+			AND NOT EXISTS (SELECT 1 FROM item_state s WHERE s.source_id=fi.source_id AND s.item_id=fi.item_id AND s.is_saved=TRUE)
+			ORDER BY fi.published_at DESC,fi.item_id DESC OFFSET $2
 		)`, src.ID, maxItemsPerSource); err != nil {
 		return err
 	}
@@ -391,10 +398,31 @@ func (s *Store) SaveProcessedSource(ctx context.Context, src config.Source, pars
 		VALUES($1,'ready',$2,NOW(),NULL,$3,'',$4,NOW())
 		ON CONFLICT(source_id) DO UPDATE SET state='ready',site_url=EXCLUDED.site_url,
 			last_success_at=NOW(),retry_at=NULL,ready_until=EXCLUDED.ready_until,last_error='',item_count=EXCLUDED.item_count,updated_at=NOW()`,
-		src.ID, parsed.SiteURL, readyUntil, len(parsed.Items)); err != nil {
+		src.ID, clip(parsed.SiteURL, 2048), readyUntil, len(parsed.Items)); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *Store) SetItemState(ctx context.Context, sourceID string, itemID int64, isRead, isSaved bool) error {
+	if !s.Enabled() {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO item_state(source_id,item_id,is_read,is_saved,updated_at)
+		VALUES($1,$2,$3,$4,NOW())
+		ON CONFLICT(source_id,item_id) DO UPDATE SET is_read=EXCLUDED.is_read,is_saved=EXCLUDED.is_saved,updated_at=NOW()`,
+		sourceID, itemID, isRead, isSaved)
+	return err
+}
+
+func (s *Store) PruneItemState(ctx context.Context) error {
+	if !s.Enabled() {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM item_state WHERE is_saved=FALSE AND is_read=FALSE AND updated_at < NOW() - INTERVAL '30 days'`)
+	return err
 }
 
 func timePtr(v sql.NullTime) *time.Time {
@@ -410,4 +438,16 @@ func timeValue(v sql.NullTime) time.Time {
 		return time.Time{}
 	}
 	return v.Time.UTC()
+}
+
+func clip(v string, max int) string {
+	v = strings.TrimSpace(v)
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(v)
+	if len(r) <= max {
+		return v
+	}
+	return string(r[:max])
 }
