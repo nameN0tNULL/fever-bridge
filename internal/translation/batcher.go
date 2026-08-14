@@ -3,11 +3,14 @@ package translation
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
 const defaultAggregationWindow = 2 * time.Second
+
+var coordinatorByGemini sync.Map
 
 type batchRequest struct {
 	ctx        context.Context
@@ -52,6 +55,17 @@ func newBatchCoordinatorForTest(gemini *Gemini, window time.Duration) *BatchCoor
 	b := &BatchCoordinator{gemini: gemini, window: window, queue: make(chan batchRequest, 64)}
 	go b.loop()
 	return b
+}
+
+// TranslateAggregatedBatchHTML reuses one coordinator for each Gemini client,
+// so independently-started source jobs are eligible for the same 2-second
+// aggregation window.
+func TranslateAggregatedBatchHTML(ctx context.Context, gemini *Gemini, docs []BatchDocument, sourceLang, targetLang string) (map[string]string, error) {
+	if gemini == nil {
+		return nil, fmt.Errorf("Gemini API key is not configured")
+	}
+	value, _ := coordinatorByGemini.LoadOrStore(gemini, NewBatchCoordinator(gemini))
+	return value.(*BatchCoordinator).TranslateBatchHTML(ctx, docs, sourceLang, targetLang)
 }
 
 func (b *BatchCoordinator) TranslateBatchHTML(ctx context.Context, docs []BatchDocument, sourceLang, targetLang string) (map[string]string, error) {
