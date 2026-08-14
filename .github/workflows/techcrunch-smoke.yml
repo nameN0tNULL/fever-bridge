@@ -64,11 +64,20 @@ jobs:
           import re
           import xml.etree.ElementTree as ET
 
-          root = ET.parse('/tmp/techcrunch.xml').getroot()
+          try:
+              root = ET.parse('/tmp/techcrunch.xml').getroot()
+          except Exception:
+              print('NOT_READY')
+              raise SystemExit(0)
+
           channel = root.find('channel')
-          assert channel is not None, 'missing RSS channel'
+          if channel is None:
+              print('NOT_READY')
+              raise SystemExit(0)
           items = channel.findall('item')
-          assert items, 'RSS contains no items'
+          if not items:
+              print('NOT_READY')
+              raise SystemExit(0)
 
           guids = [(it.findtext('guid') or '') for it in items]
           titles = [(it.findtext('title') or '') for it in items]
@@ -76,17 +85,24 @@ jobs:
 
           processing = any(g.startswith('feverbridge-processing:techcrunch') for g in guids)
           if processing:
-              assert any('加工' in t for t in titles), titles
-              print('PROCESSING')
+              if not any('加工' in t for t in titles):
+                  print('NOT_READY')
+              else:
+                  print('PROCESSING')
               raise SystemExit(0)
 
           links = [(it.findtext('link') or '') for it in items]
-          assert any('techcrunch.com' in link for link in links), links[:5]
+          if not any('techcrunch.com' in link for link in links):
+              print('NOT_READY')
+              raise SystemExit(0)
           raw_full = [d for d in descriptions if len(d) >= 1800]
-          assert raw_full, f'full-text extraction failed; lengths={[len(d) for d in descriptions]}'
+          if not raw_full:
+              print('NOT_READY')
+              raise SystemExit(0)
           bilingual = [d for d in raw_full if 'feverbridge-bilingual' in d and 'lang="zh-CN"' in d and 'lang="en"' in d]
-          assert bilingual, 'ready feed is missing bilingual content'
-          assert any(re.search(r'[\u4e00-\u9fff]', d) for d in bilingual), 'no Chinese translation found'
+          if not bilingual or not any(re.search(r'[\u4e00-\u9fff]', d) for d in bilingual):
+              print('NOT_READY')
+              raise SystemExit(0)
           print('READY')
           PY
             )
@@ -105,6 +121,8 @@ jobs:
                 exit 1
               }
               echo "TechCrunch processing state OK (attempt $i)"
+            else
+              echo "TechCrunch not ready yet (attempt $i)"
             fi
             sleep 5
           done
