@@ -31,16 +31,16 @@ func TestAzureTranslateHTML(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		if r.Header.Get("Ocp-Apim-Subscription-Key") != "test-key" {
-			t.Fatalf("missing subscription key")
+			t.Errorf("missing subscription key")
 		}
 		if r.Header.Get("Ocp-Apim-Subscription-Region") != "test-region" {
-			t.Fatalf("missing subscription region")
+			t.Errorf("missing subscription region")
 		}
 		if got := r.URL.Query().Get("from"); got != "en" {
-			t.Fatalf("from=%q", got)
+			t.Errorf("from=%q", got)
 		}
 		if got := r.URL.Query().Get("to"); got != "zh-Hans" {
-			t.Fatalf("to=%q", got)
+			t.Errorf("to=%q", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `[{"translations":[{"text":"这是中文译文。","to":"zh-Hans"}]}]`)
@@ -59,13 +59,35 @@ func TestAzureTranslateHTML(t *testing.T) {
 	if calls < 2 {
 		t.Fatalf("expected long input to be split, calls=%d", calls)
 	}
+	firstCalls := calls
 
 	_, err = tr.TranslateHTML(context.Background(), input, "en", "zh-CN")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls < 2 {
-		t.Fatalf("unexpected call count %d", calls)
+	if calls != firstCalls {
+		t.Fatalf("expected cached translation, calls=%d first=%d", calls, firstCalls)
+	}
+}
+
+func TestWebhookQuotaCircuitBreaker(t *testing.T) {
+	var calls int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusBadGateway)
+		io.WriteString(w, `{"error":"4006: you have used up your daily free allocation of 10,000 neurons"}`)
+	}))
+	defer ts.Close()
+
+	tr := &Webhook{URL: ts.URL, HTTP: ts.Client(), cache: map[string]cached{}}
+	if _, err := tr.TranslateHTML(context.Background(), "first", "en", "zh-CN"); err == nil {
+		t.Fatal("expected quota error")
+	}
+	if _, err := tr.TranslateHTML(context.Background(), "second", "en", "zh-CN"); err == nil {
+		t.Fatal("expected circuit breaker error")
+	}
+	if calls != 1 {
+		t.Fatalf("quota circuit breaker did not stop repeated requests: calls=%d", calls)
 	}
 }
 
