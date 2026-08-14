@@ -59,6 +59,14 @@ func main() {
 			log.Printf("database prune warning: %v", pruneErr)
 		}
 		cancel()
+
+		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+		if stats, statsErr := db.Stats(ctx); statsErr != nil {
+			log.Printf("database stats warning: %v", statsErr)
+		} else {
+			log.Printf("database storage bytes=%d sources=%d feed_items=%d item_states=%d", stats.DatabaseBytes, stats.Sources, stats.FeedItems, stats.ItemStates)
+		}
+		cancel()
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
