@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,23 +14,22 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/nameN0tNULL/fever-bridge/internal/catalog"
 	"github.com/nameN0tNULL/fever-bridge/internal/config"
 	"github.com/nameN0tNULL/fever-bridge/internal/fetch"
-	"github.com/nameN0tNULL/fever-bridge/internal/githubconfig"
 	"github.com/nameN0tNULL/fever-bridge/internal/sourceplugins"
 )
 
 type Handler struct {
 	next      http.Handler
-	store     *githubconfig.Store
-	fallback  config.Config
+	catalog   *catalog.Catalog
 	fetch     *fetch.Client
 	adminUser string
 	adminPass string
 }
 
-func New(next http.Handler, fallback config.Config, store *githubconfig.Store, user, pass string) http.Handler {
-	return &Handler{next: next, fallback: fallback, store: store, fetch: fetch.New(), adminUser: user, adminPass: pass}
+func New(next http.Handler, cat *catalog.Catalog, user, pass string) http.Handler {
+	return &Handler{next: next, catalog: cat, fetch: fetch.New(), adminUser: user, adminPass: pass}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -59,7 +57,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == "/admin/api/sources":
 		h.listSources(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/admin/api/plugins":
-		jsonResponse(w, map[string]any{"plugins": sourceplugins.IDs(), "translation_configured": strings.TrimSpace(os.Getenv("TRANSLATION_WEBHOOK_URL")) != ""})
+		jsonResponse(w, map[string]any{
+			"plugins": sourceplugins.IDs(),
+			"translation_configured": strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != "" ||
+				strings.TrimSpace(os.Getenv("TRANSLATION_WEBHOOK_URL")) != "" ||
+				strings.TrimSpace(os.Getenv("AZURE_TRANSLATOR_KEY")) != "",
+		})
 	case r.Method == http.MethodPost && r.URL.Path == "/admin/api/probe":
 		h.requireJSON(w, r, h.probe)
 	case r.Method == http.MethodPost && r.URL.Path == "/admin/api/sources":
@@ -92,22 +95,18 @@ func (h *Handler) requireJSON(w http.ResponseWriter, r *http.Request, fn func(ht
 	fn(w, r)
 }
 
-func (h *Handler) loadConfig(ctx context.Context) (config.Config, error) {
-	if h.store == nil || !h.store.Enabled() {
-		return h.fallback, nil
+func (h *Handler) loadConfig(context.Context) (config.Config, error) {
+	if h.catalog == nil {
+		return config.Config{}, fmt.Errorf("source catalog is not configured")
 	}
-	data, _, err := h.store.Load(ctx)
-	if err != nil {
-		return config.Config{}, err
-	}
-	return config.ParseYAML(bytes.NewReader(data))
+	return h.catalog.Config(), nil
 }
 
 func (h *Handler) saveConfig(ctx context.Context, cfg config.Config, message string) error {
-	if h.store == nil || !h.store.Enabled() {
-		return fmt.Errorf("GitHub persistence is not configured; set GITHUB_TOKEN and GITHUB_REPOSITORY")
+	if h.catalog == nil {
+		return fmt.Errorf("source catalog is not configured")
 	}
-	return h.store.Save(ctx, config.MarshalYAML(cfg), message)
+	return h.catalog.Save(ctx, cfg, message)
 }
 
 func (h *Handler) listSources(w http.ResponseWriter, r *http.Request) {
@@ -116,7 +115,23 @@ func (h *Handler) listSources(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	jsonResponse(w, map[string]any{"sources": cfg.Sources, "writable": h.store != nil && h.store.Enabled()})
+	states := map[string]any{}
+	if h.catalog != nil {
+		if db := h.catalog.Database(); db != nil && db.Enabled() {
+			if got, err := db.ListSourceStates(r.Context()); err == nil {
+				for k, v := range got {
+					states[k] = v
+				}
+			}
+		}
+	}
+	backend := "memory"
+	writable := false
+	if h.catalog != nil {
+		backend = h.catalog.Backend()
+		writable = h.catalog.Writable()
+	}
+	jsonResponse(w, map[string]any{"sources": cfg.Sources, "states": states, "writable": writable, "backend": backend})
 }
 
 func (h *Handler) createSource(w http.ResponseWriter, r *http.Request) {
@@ -146,7 +161,7 @@ func (h *Handler) createSource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 502)
 		return
 	}
-	jsonResponse(w, map[string]any{"ok": true, "source": src, "redeploying": true})
+	jsonResponse(w, map[string]any{"ok": true, "source": src, "backend": h.catalog.Backend(), "redeploying": false})
 }
 
 func (h *Handler) updateSource(w http.ResponseWriter, r *http.Request) {
@@ -188,7 +203,7 @@ func (h *Handler) updateSource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 502)
 		return
 	}
-	jsonResponse(w, map[string]any{"ok": true, "source": src, "redeploying": true})
+	jsonResponse(w, map[string]any{"ok": true, "source": src, "backend": h.catalog.Backend(), "redeploying": false})
 }
 
 func (h *Handler) deleteSource(w http.ResponseWriter, r *http.Request) {
@@ -216,7 +231,7 @@ func (h *Handler) deleteSource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 502)
 		return
 	}
-	jsonResponse(w, map[string]any{"ok": true, "redeploying": true})
+	jsonResponse(w, map[string]any{"ok": true, "backend": h.catalog.Backend(), "redeploying": false})
 }
 
 func validateSource(src config.Source) error {
