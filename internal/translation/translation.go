@@ -369,6 +369,7 @@ func cacheStore(mu *sync.Mutex, cache *map[string]cached, key, text string) {
 			if now.After(c.expires) {
 				delete(*cache, k)
 			}
+		}
 		if len(*cache) >= 512 {
 			*cache = map[string]cached{}
 		}
