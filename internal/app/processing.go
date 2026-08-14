@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/xml"
 	"fmt"
 	"net/http"
@@ -55,24 +56,6 @@ type sourceJobs struct {
 
 func newSourceJobs() *sourceJobs {
 	return &sourceJobs{jobs: map[string]*sourceJob{}}
-}
-
-func (j *sourceJobs) has(key string) bool {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	_, ok := j.jobs[key]
-	return ok
-}
-
-func (j *sourceJobs) seed(key string, entry sourceJob) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if _, exists := j.jobs[key]; exists {
-		return
-	}
-	copy := entry
-	copy.parsed = cloneParsed(entry.parsed)
-	j.jobs[key] = &copy
 }
 
 // getOrStart implements stale-while-revalidate. The first request starts a
@@ -134,7 +117,6 @@ func (j *sourceJobs) run(key string, runner func(context.Context) (feed.Parsed, 
 	if err != nil {
 		entry.lastErr = err.Error()
 		if entry.hasReady {
-			// Keep a stale successful result visible and retry refresh soon.
 			entry.state = jobReady
 			entry.readyUntil = now.Add(jobRetryDelay)
 			return
@@ -157,31 +139,22 @@ func cloneParsed(in feed.Parsed) feed.Parsed {
 	return out
 }
 
+func sourceJobKey(src config.Source) string {
+	fingerprint := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%t\x00%t", src.ID, src.URL, src.Plugin, src.Selector, src.FullText, src.Bilingual)
+	sum := sha256.Sum256([]byte(fingerprint))
+	return src.ID + ":" + fmt.Sprintf("%x", sum[:8])
+}
+
 func (s *Server) processedSource(ctx context.Context, src config.Source) sourceJobView {
 	if s.jobs == nil {
 		s.jobs = newSourceJobs()
 	}
-	// Restore the last durable result into the fast in-memory scheduler once per
-	// process. PostgreSQL is authoritative across Render restarts; memory only
-	// coordinates goroutines within the current process.
-	if s.db != nil && s.db.Enabled() && !s.jobs.has(src.ID) {
-		if snap, err := s.db.LoadProcessedSource(ctx, src.ID); err == nil && snap.State != "" {
-			state := sourceJobState(snap.State)
-			switch state {
-			case jobIdle, jobProcessing, jobReady, jobFailed:
-			default:
-				state = jobIdle
-			}
-			if snap.Parsed.Title == "" {
-				snap.Parsed.Title = src.Title
-			}
-			s.jobs.seed(src.ID, sourceJob{
-				state: state, parsed: snap.Parsed, hasReady: snap.HasReady,
-				readyUntil: snap.ReadyUntil, retryAt: snap.RetryAt, lastErr: snap.LastError,
-			})
-		}
-	}
-	return s.jobs.getOrStart(src.ID, func(jobCtx context.Context) (feed.Parsed, error) {
+	// Full article bodies and translations are intentionally memory-only. The
+	// durable source_state table is used for status/history, not to pretend that
+	// a READY body survived a Render restart. A configuration fingerprint is
+	// part of the memory key so an Admin edit takes effect immediately.
+	key := sourceJobKey(src)
+	return s.jobs.getOrStart(key, func(jobCtx context.Context) (feed.Parsed, error) {
 		if s.db != nil && s.db.Enabled() {
 			persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = s.db.MarkProcessing(persistCtx, src.ID)
@@ -366,7 +339,6 @@ func (s *Server) translateFallback(ctx context.Context, docs []translation.Batch
 				if err == nil && strings.TrimSpace(text) != "" {
 					results <- result{id: doc.ID, text: text}
 				}
-			}
 		}()
 	}
 	go func() {
