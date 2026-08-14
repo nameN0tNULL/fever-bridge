@@ -10,6 +10,7 @@ import (
 	"github.com/nameN0tNULL/fever-bridge/internal/feed"
 	"github.com/nameN0tNULL/fever-bridge/internal/sourceplugins"
 	_ "github.com/nameN0tNULL/fever-bridge/internal/sourceplugins/reutersradar"
+	_ "github.com/nameN0tNULL/fever-bridge/internal/sourceplugins/techcrunch"
 	_ "github.com/nameN0tNULL/fever-bridge/internal/sourceplugins/ycnews"
 	_ "github.com/nameN0tNULL/fever-bridge/internal/sourceplugins/zaobaorealtime"
 )
