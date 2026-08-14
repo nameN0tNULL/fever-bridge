@@ -61,8 +61,10 @@ type Webhook struct {
 	Token string
 	HTTP  *http.Client
 
-	mu    sync.Mutex
-	cache map[string]cached
+	mu           sync.Mutex
+	cache        map[string]cached
+	blockedUntil time.Time
+	blockedReason string
 }
 
 type Azure struct {
@@ -124,6 +126,9 @@ func (w *Webhook) TranslateHTML(ctx context.Context, input, sourceLang, targetLa
 	if text, ok := cacheLookup(&w.mu, w.cache, key); ok {
 		return text, nil
 	}
+	if reason, blocked := w.blocked(); blocked {
+		return "", fmt.Errorf("translation webhook temporarily disabled after quota exhaustion: %s", reason)
+	}
 
 	payload, err := json.Marshal(request{Text: input, Format: "html", SourceLang: sourceLang, TargetLang: targetLang})
 	if err != nil {
@@ -148,7 +153,11 @@ func (w *Webhook) TranslateHTML(ctx context.Context, input, sourceLang, targetLa
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("translation webhook: status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		message := strings.TrimSpace(string(body))
+		if isDailyQuotaError(message) {
+			w.blockFor(time.Hour, message)
+		}
+		return "", fmt.Errorf("translation webhook: status %d: %s", resp.StatusCode, message)
 	}
 	var out response
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -159,6 +168,27 @@ func (w *Webhook) TranslateHTML(ctx context.Context, input, sourceLang, targetLa
 	}
 	cacheStore(&w.mu, &w.cache, key, out.Text)
 	return out.Text, nil
+}
+
+func (w *Webhook) blocked() (string, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if time.Now().Before(w.blockedUntil) {
+		return w.blockedReason, true
+	}
+	return "", false
+}
+
+func (w *Webhook) blockFor(d time.Duration, reason string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.blockedUntil = time.Now().Add(d)
+	w.blockedReason = reason
+}
+
+func isDailyQuotaError(message string) bool {
+	v := strings.ToLower(message)
+	return strings.Contains(v, "daily free allocation") || strings.Contains(v, "10,000 neurons") || strings.Contains(v, "4006") || strings.Contains(v, "3036")
 }
 
 var (
