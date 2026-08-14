@@ -4,13 +4,13 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
 const (
 	defaultAggregationWindow = 2 * time.Second
-	geminiDocumentWorkers    = 3
+	geminiSourceWorkers      = 2
+	geminiDocumentWorkers    = 2
 )
 
 var coordinatorByGemini sync.Map
@@ -28,14 +28,15 @@ type batchResponse struct {
 	err          error
 }
 
-// BatchCoordinator merges source-level translation jobs arriving within a
-// short window. This keeps multiple simultaneous RSS/Fever refreshes from
-// immediately producing one Gemini request stream per source.
+// BatchCoordinator collects source-level translation jobs for a short window
+// and then schedules them through a bounded global worker pool. Each source
+// completes independently: a slow long-form feed cannot keep a short feed in
+// PROCESSING merely because both arrived in the same aggregation window.
 type BatchCoordinator struct {
-	gemini *Gemini
-	window time.Duration
-	queue  chan batchRequest
-	seq    atomic.Uint64
+	gemini      *Gemini
+	window      time.Duration
+	queue       chan batchRequest
+	sourceSlots chan struct{}
 }
 
 func newBatchCoordinator(gemini *Gemini, window time.Duration) *BatchCoordinator {
@@ -45,7 +46,12 @@ func newBatchCoordinator(gemini *Gemini, window time.Duration) *BatchCoordinator
 	if window <= 0 {
 		window = defaultAggregationWindow
 	}
-	return &BatchCoordinator{gemini: gemini, window: window, queue: make(chan batchRequest, 64)}
+	return &BatchCoordinator{
+		gemini:      gemini,
+		window:      window,
+		queue:       make(chan batchRequest, 64),
+		sourceSlots: make(chan struct{}, geminiSourceWorkers),
+	}
 }
 
 func NewBatchCoordinator(gemini *Gemini) *BatchCoordinator {
@@ -64,10 +70,9 @@ func newBatchCoordinatorForTest(gemini *Gemini, window time.Duration) *BatchCoor
 	return b
 }
 
-// TranslateAggregatedBatchHTML reuses one coordinator for each Gemini client,
-// so independently-started source jobs are eligible for the same 2-second
-// aggregation window. A candidate coordinator is started only if it actually
-// wins LoadOrStore, avoiding a leaked goroutine on every cache hit.
+// TranslateAggregatedBatchHTML reuses one coordinator for each Gemini client.
+// The two-second window coalesces bursts before bounded scheduling, while each
+// source remains a separate logical Gemini batch and has an independent result.
 func TranslateAggregatedBatchHTML(ctx context.Context, gemini *Gemini, docs []BatchDocument, sourceLang, targetLang string) (map[string]string, error) {
 	if gemini == nil {
 		return nil, fmt.Errorf("Gemini API key is not configured")
@@ -128,71 +133,33 @@ func (b *BatchCoordinator) loop() {
 			default:
 			}
 		}
-		b.execute(requests)
-	}
-}
-
-func (b *BatchCoordinator) execute(requests []batchRequest) {
-	if len(requests) == 0 {
-		return
-	}
-	// Translation direction is currently en -> zh-CN. Keep requests with a
-	// different direction isolated rather than mixing semantics in one prompt.
-	groups := map[string][]int{}
-	for i, req := range requests {
-		key := req.sourceLang + "\x00" + req.targetLang
-		groups[key] = append(groups[key], i)
-	}
-	for _, indexes := range groups {
-		b.executeGroup(requests, indexes)
-	}
-}
-
-func (b *BatchCoordinator) executeGroup(requests []batchRequest, indexes []int) {
-	if len(indexes) == 0 {
-		return
-	}
-	type mapping struct {
-		requestIndex int
-		originalID   string
-	}
-	merged := make([]BatchDocument, 0)
-	lookup := map[string]mapping{}
-	for _, requestIndex := range indexes {
-		req := requests[requestIndex]
-		prefix := fmt.Sprintf("r%d-", b.seq.Add(1))
-		for _, doc := range req.docs {
-			id := prefix + doc.ID
-			merged = append(merged, BatchDocument{ID: id, HTML: doc.HTML})
-			lookup[id] = mapping{requestIndex: requestIndex, originalID: doc.ID}
+		// Scheduling is asynchronous so the coordinator can immediately collect
+		// the next burst. sourceSlots is the global concurrency guard.
+		for _, req := range requests {
+			go b.executeRequest(req)
 		}
 	}
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	translated, err := b.translateMerged(ctx, merged, requests[indexes[0]].sourceLang, requests[indexes[0]].targetLang)
-	cancel()
+func (b *BatchCoordinator) executeRequest(req batchRequest) {
+	select {
+	case b.sourceSlots <- struct{}{}:
+		defer func() { <-b.sourceSlots }()
+	case <-req.ctx.Done():
+		return
+	}
 
-	perRequest := make(map[int]map[string]string, len(indexes))
-	for _, requestIndex := range indexes {
-		perRequest[requestIndex] = map[string]string{}
-	}
-	for mergedID, text := range translated {
-		m, ok := lookup[mergedID]
-		if !ok {
-			continue
-		}
-		perRequest[m.requestIndex][m.originalID] = text
-	}
-	for _, requestIndex := range indexes {
-		requests[requestIndex].response <- batchResponse{translations: perRequest[requestIndex], err: err}
+	translated, err := b.translateSource(req.ctx, req.docs, req.sourceLang, req.targetLang)
+	select {
+	case req.response <- batchResponse{translations: translated, err: err}:
+	case <-req.ctx.Done():
 	}
 }
 
-// translateMerged keeps small requests as one true Gemini batch. Once the
-// merged text is larger than a normal Gemini pack, it fans individual
-// documents out to a small worker pool. Each document still uses Gemini's
-// chunk/pack logic, while long feeds no longer wait for every article serially.
-func (b *BatchCoordinator) translateMerged(ctx context.Context, docs []BatchDocument, sourceLang, targetLang string) (map[string]string, error) {
+// translateSource preserves a true multi-document Gemini request for small
+// sources. Long sources fan their documents through a small worker pool; each
+// document still uses Gemini's own chunk/pack logic.
+func (b *BatchCoordinator) translateSource(ctx context.Context, docs []BatchDocument, sourceLang, targetLang string) (map[string]string, error) {
 	if len(docs) == 0 {
 		return map[string]string{}, nil
 	}
