@@ -53,6 +53,12 @@ func main() {
 			log.Fatalf("database startup failed: %v", err)
 		}
 		defer db.Close()
+
+		ctx, cancel = context.WithTimeout(context.Background(), 15*time.Second)
+		if pruneErr := db.Prune(ctx); pruneErr != nil {
+			log.Printf("database prune warning: %v", pruneErr)
+		}
+		cancel()
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
