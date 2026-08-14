@@ -9,7 +9,7 @@ import (
 
 const (
 	defaultAggregationWindow = 2 * time.Second
-	geminiSourceWorkers      = 2
+	geminiSourceWorkers      = 3
 	geminiDocumentWorkers    = 2
 )
 
@@ -133,8 +133,6 @@ func (b *BatchCoordinator) loop() {
 			default:
 			}
 		}
-		// Scheduling is asynchronous so the coordinator can immediately collect
-		// the next burst. sourceSlots is the global concurrency guard.
 		for _, req := range requests {
 			go b.executeRequest(req)
 		}
