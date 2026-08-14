@@ -31,6 +31,14 @@ sources:
     selector: ""
     plugin: "reuters-radar"
     bilingual: true
+  - id: "techcrunch"
+    title: "TechCrunch"
+    url: "https://techcrunch.com/feed/"
+    group: "Tech"
+    full_text: true
+    selector: ""
+    plugin: "techcrunch-fulltext"
+    bilingual: true
   - id: "ycombinator-news"
     title: "YC News"
     url: "https://news.ycombinator.com/rss"
