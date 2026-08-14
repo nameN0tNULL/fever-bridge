@@ -37,8 +37,8 @@ sources:
     group: "Tech"
     full_text: true
     selector: ""
-    plugin: "techcrunch-fulltext"
-    bilingual: true
+    plugin: "techcrunch-fulltext-bilingual"
+    bilingual: false
   - id: "ycombinator-news"
     title: "YC News"
     url: "https://news.ycombinator.com/rss"
