@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
     paths:
+      - internal/app/**
+      - internal/translation/**
+      - config/sources.yaml
       - .github/workflows/gemini-production-smoke.yml
   workflow_dispatch:
 
@@ -34,7 +37,7 @@ jobs:
             label="$3"
             saw_processing=0
 
-            for i in $(seq 1 36); do
+            for i in $(seq 1 48); do
               status=$(curl -sS -D "/tmp/${source_id}.headers" -o "/tmp/${source_id}.xml" -w '%{http_code}' --max-time 35 \
                 "$BASE_URL/rss/$RSS_TOKEN/${source_id}.xml" || true)
 
@@ -106,5 +109,14 @@ jobs:
             return 1
           }
 
-          check_feed techcrunch 1800 TechCrunch
-          check_feed ycombinator-news 1200 YC-News
+          check_feed techcrunch 1800 TechCrunch &
+          tech_pid=$!
+          check_feed ycombinator-news 1200 YC-News &
+          yc_pid=$!
+
+          tech_status=0
+          yc_status=0
+          wait "$tech_pid" || tech_status=$?
+          wait "$yc_pid" || yc_status=$?
+          test "$tech_status" -eq 0
+          test "$yc_status" -eq 0
