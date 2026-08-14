@@ -50,8 +50,8 @@ func TestGeminiTranslateBatchHTML(t *testing.T) {
 
 	g := &Gemini{APIKey: "test-key", Model: "gemini-2.5-flash-lite", Endpoint: ts.URL, HTTP: ts.Client()}
 	docs := []BatchDocument{
-		{ID: "a", HTML: `<article><p>` + strings.Repeat("English article paragraph. ", 500) + `</p></article>`},
-		{ID: "b", HTML: `<p>` + strings.Repeat("Second English document. ", 350) + `</p>`},
+		{ID: "a", HTML: `<article><p>` + strings.Repeat("English article paragraph. ", 900) + `</p></article>`},
+		{ID: "b", HTML: `<p>` + strings.Repeat("Second English document. ", 550) + `</p>`},
 	}
 	got, err := g.TranslateBatchHTML(context.Background(), docs, "en", "zh-CN")
 	if err != nil {
