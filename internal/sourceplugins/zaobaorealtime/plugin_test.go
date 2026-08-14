@@ -43,7 +43,7 @@ func TestLoadFullText(t *testing.T) {
 	list := `<a href="/realtime/china/story20260813-1234567">列表标题</a>`
 	article := `<html><head><script type="application/ld+json">{
 "@type":"NewsArticle","headline":"正文标题","datePublished":"2026-08-13T10:30:00+08:00"
-}</script></head><body><div class="articleBody"><p>第一段正文。</p><div><p>第二段正文。</p></div></div><footer>不要这个</footer></body></html>`
+}</script></head><body><div class="articleBody"><p>第一段正文。这里是一段用于测试全文抽取的新闻内容，包含足够多的有效中文文字，用来模拟真实新闻文章而不是只有几个字的占位片段。</p><div><p>第二段正文。正文继续描述事件背景、时间、地点、相关人物以及后续影响，确保提取器能够识别这是主要文章区域而不是导航或推荐链接。</p></div></div><footer>不要这个</footer></body></html>`
 	f := fakeFetcher{listURL: list, articleURL: article}
 	p, err := (plugin{}).Load(context.Background(), config.Source{ID: "zaobao", Title: "Zaobao", URL: listURL, FullText: true}, f)
 	if err != nil {
