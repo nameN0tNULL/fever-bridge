@@ -17,6 +17,8 @@ services:
         sync: false
       - key: RSS_TOKEN
         sync: false
+      - key: DATABASE_URL
+        sync: false
       - key: GITHUB_REPOSITORY
         value: nameN0tNULL/fever-bridge
       - key: GITHUB_BRANCH
