@@ -17,10 +17,11 @@ const pageHTML = `<!doctype html>
 <h2>添加 / 编辑消息源</h2>
 <form id="source-form">
 <div class="row"><div><label for="id">ID</label><input id="id" name="id" type="text" placeholder="my-feed" required></div><div><label for="title">标题</label><input id="title" name="title" type="text" placeholder="My Feed" required></div></div>
-<label for="url">网站或 Feed URL</label><div class="actions"><input id="url" name="url" type="url" placeholder="https://example.com" required><button type="button" id="probe">Probe</button></div>
-<div class="row"><div><label for="group">分组</label><input id="group" name="group" type="text" value="Subscriptions"></div><div><label for="plugin">专用插件</label><select id="plugin" name="plugin"><option value="">通用 RSS/Atom</option></select></div></div>
-<label for="selector">正文 Selector（预留）</label><input id="selector" name="selector" type="text" placeholder="例如 article .content">
-<div class="checks"><label><input id="full_text" type="checkbox"> 抓取原文全文</label><label><input id="bilingual" type="checkbox"> 英文自动翻译（中英对照）</label></div>
+<label for="url">网站或 Feed URL</label><div class="actions"><input id="url" name="url" type="url" placeholder="https://example.com/feed.xml" required><button type="button" id="probe">Probe</button></div>
+<div class="row"><div><label for="group">分组</label><input id="group" name="group" type="text" value="Subscriptions"></div><div><label for="plugin">专用 Source 插件</label><select id="plugin" name="plugin"><option value="">通用 RSS/Atom</option></select></div></div>
+<div class="row"><div><label for="fulltext_plugin">全文解析插件</label><select id="fulltext_plugin" name="fulltext_plugin"><option value="morss-lite">morss-lite</option></select></div><div><label for="selector">正文 Selector（可选）</label><input id="selector" name="selector" type="text" placeholder="例如 article、.article-body"></div></div>
+<div class="checks"><label><input id="full_text" type="checkbox"> 使用全文插件抓取原文全文</label><label><input id="bilingual" type="checkbox"> 英文自动翻译（中英对照）</label></div>
+<p class="muted">普通 RSS/Atom 勾选全文后：读取 Feed → 打开每篇文章链接 → 使用所选全文插件（默认 morss-lite）提取正文 → Fever / 私有 RSS 客户端直接读取全文。</p>
 <div id="translation-note" class="notice" hidden>中英对照已开启，但当前没有配置 Gemini / Cloudflare / Azure 翻译服务。</div>
 <div class="actions"><button class="primary" type="submit">保存</button><button type="button" id="reset">清空</button><span id="mode" class="pill">新增</span></div>
 </form>
@@ -40,33 +41,39 @@ let sourceStates = {};
 let editing = null;
 let translationConfigured = false;
 let backend = 'memory';
+let defaultFulltextPlugin = 'morss-lite';
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function status(v){$('#status').textContent=typeof v==='string'?v:JSON.stringify(v,null,2);}
 async function api(url,opts={}){const r=await fetch(url,opts);const text=await r.text();let data;try{data=JSON.parse(text)}catch{data=text}if(!r.ok)throw new Error(typeof data==='string'?data:(data.error||JSON.stringify(data)));return data;}
 function pluginLabel(id){if(id==='reuters-radar')return 'Reuters Radar（免费：GDELT + Google News）';if(id==='reuters-china')return 'Reuters China（授权源）';return id;}
+function fulltextLabel(id){if(id==='morss-lite')return 'morss-lite（推荐）';return id;}
 function stateCell(id){const s=sourceStates[id];if(!s)return '<span class="pill state-idle">memory</span>';const st=s.state||'idle';let detail='';if(s.last_success_at)detail='<br><small>成功 '+esc(new Date(s.last_success_at).toLocaleString())+'</small>';if(st==='failed'&&s.last_error)detail='<br><small title="'+esc(s.last_error)+'">'+esc(String(s.last_error).slice(0,70))+'</small>';if(s.item_count)detail+='<br><small>'+esc(s.item_count)+' items</small>';return '<span class="pill state-'+esc(st)+'">'+esc(st)+'</span>'+detail;}
 function render(){
   let html='';
   for(const s of sources){
     const type=s.Plugin?'<span class="pill">'+esc(s.Plugin)+'</span>':'RSS/Atom';
     const bilingual=s.Bilingual?' <span class="pill">中英</span>':'';
-    const full=s.FullText?' <span class="pill">全文</span>':'';
+    const engine=s.FullTextPlugin||defaultFulltextPlugin;
+    const full=s.FullText?' <span class="pill">全文 · '+esc(engine)+'</span>':'';
     html+='<tr><td><strong>'+esc(s.ID)+'</strong><br>'+esc(s.Title)+'</td><td>'+stateCell(s.ID)+'</td><td class="hide-small">'+esc(s.Group)+'</td><td>'+type+full+bilingual+'</td><td class="hide-small"><a href="'+esc(s.URL)+'" rel="noreferrer">'+esc(s.URL)+'</a></td><td><button data-edit="'+esc(s.ID)+'">编辑</button> <button class="danger" data-del="'+esc(s.ID)+'">删除</button></td></tr>';
   }
   $('#sources').innerHTML=html;
   document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>edit(b.dataset.edit));
   document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>removeSource(b.dataset.del));
 }
-async function loadPlugins(){try{const d=await api('/admin/api/plugins');translationConfigured=!!d.translation_configured;const p=$('#plugin');const current=p.value;let options='<option value="">通用 RSS/Atom</option>';for(const id of (d.plugins||[])){options+='<option value="'+esc(id)+'">'+esc(pluginLabel(id))+'</option>';}p.innerHTML=options;p.value=current;updateTranslationNote();}catch(e){status(e.message)}}
+async function loadPlugins(){try{const d=await api('/admin/api/plugins');translationConfigured=!!d.translation_configured;defaultFulltextPlugin=d.default_fulltext_plugin||'morss-lite';const p=$('#plugin');const current=p.value;let options='<option value="">通用 RSS/Atom</option>';for(const id of (d.plugins||[])){options+='<option value="'+esc(id)+'">'+esc(pluginLabel(id))+'</option>';}p.innerHTML=options;p.value=current;const fp=$('#fulltext_plugin');const fcurrent=fp.value||defaultFulltextPlugin;let foptions='';for(const id of (d.fulltext_plugins||[])){foptions+='<option value="'+esc(id)+'">'+esc(fulltextLabel(id))+'</option>';}if(!foptions)foptions='<option value="morss-lite">morss-lite</option>';fp.innerHTML=foptions;fp.value=[...fp.options].some(o=>o.value===fcurrent)?fcurrent:defaultFulltextPlugin;updateFulltextControls();updateTranslationNote();}catch(e){status(e.message)}}
 async function load(){try{const d=await api('/admin/api/sources');sources=d.sources||[];sourceStates=d.states||{};backend=d.backend||'memory';render();if(backend==='postgresql')status('持久化：PostgreSQL（Aiven）。保存立即生效；数据库只存配置、状态、轻量文章索引和 Fever 状态，不存正文/译文。');else if(backend==='github')status('持久化：GitHub fallback。设置 DATABASE_URL 后会切换到 PostgreSQL。');else status('只读/内存模式：请配置 DATABASE_URL 或 GitHub persistence。');}catch(e){status(e.message)}}
-function edit(id){const s=sources.find(x=>x.ID===id);if(!s)return;editing=id;$('#id').value=s.ID;$('#id').disabled=true;$('#title').value=s.Title;$('#url').value=s.URL;$('#group').value=s.Group||'Subscriptions';$('#selector').value=s.Selector||'';$('#plugin').value=s.Plugin||'';$('#full_text').checked=!!s.FullText;$('#bilingual').checked=!!s.Bilingual;$('#mode').textContent='编辑 '+id;updateTranslationNote();window.scrollTo({top:0,behavior:'smooth'});}
-function reset(){editing=null;$('#source-form').reset();$('#group').value='Subscriptions';$('#full_text').checked=true;$('#bilingual').checked=true;$('#id').disabled=false;$('#mode').textContent='新增';updateTranslationNote();}
-function payload(){return {ID:$('#id').value.trim(),Title:$('#title').value.trim(),URL:$('#url').value.trim(),Group:$('#group').value.trim()||'Subscriptions',FullText:$('#full_text').checked,Selector:$('#selector').value.trim(),Plugin:$('#plugin').value,Bilingual:$('#bilingual').checked};}
+function edit(id){const s=sources.find(x=>x.ID===id);if(!s)return;editing=id;$('#id').value=s.ID;$('#id').disabled=true;$('#title').value=s.Title;$('#url').value=s.URL;$('#group').value=s.Group||'Subscriptions';$('#selector').value=s.Selector||'';$('#plugin').value=s.Plugin||'';$('#full_text').checked=!!s.FullText;$('#fulltext_plugin').value=s.FullTextPlugin||defaultFulltextPlugin;$('#bilingual').checked=!!s.Bilingual;$('#mode').textContent='编辑 '+id;updateFulltextControls();updateTranslationNote();window.scrollTo({top:0,behavior:'smooth'});}
+function reset(){editing=null;$('#source-form').reset();$('#group').value='Subscriptions';$('#full_text').checked=false;$('#bilingual').checked=false;$('#fulltext_plugin').value=defaultFulltextPlugin;$('#id').disabled=false;$('#mode').textContent='新增';updateFulltextControls();updateTranslationNote();}
+function payload(){const sourcePlugin=$('#plugin').value;const fullText=$('#full_text').checked;return {ID:$('#id').value.trim(),Title:$('#title').value.trim(),URL:$('#url').value.trim(),Group:$('#group').value.trim()||'Subscriptions',FullText:fullText,FullTextPlugin:(fullText&&!sourcePlugin)?($('#fulltext_plugin').value||defaultFulltextPlugin):'',Selector:$('#selector').value.trim(),Plugin:sourcePlugin,Bilingual:$('#bilingual').checked};}
 function updateTranslationNote(){$('#translation-note').hidden=!($('#bilingual').checked&&!translationConfigured);}
+function updateFulltextControls(){const generic=!$('#plugin').value;$('#fulltext_plugin').disabled=!$('#full_text').checked||!generic;}
 $('#bilingual').onchange=updateTranslationNote;
+$('#full_text').onchange=updateFulltextControls;
+$('#plugin').onchange=updateFulltextControls;
 $('#source-form').onsubmit=async ev=>{ev.preventDefault();try{const p=payload();const target=editing?'/admin/api/sources/'+encodeURIComponent(editing):'/admin/api/sources';const method=editing?'PUT':'POST';const d=await api(target,{method,headers:{'content-type':'application/json'},body:JSON.stringify(p)});status(d);reset();await load();}catch(e){status(e.message)}};
 $('#reset').onclick=reset;
-$('#probe').onclick=async()=>{const u=$('#url').value.trim();if(!u)return;try{status('Probing…');const d=await api('/admin/api/probe',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:u})});status(d);if(d.plugin_suggestion){$('#plugin').value=d.plugin_suggestion;if(d.plugin_suggestion==='reuters-radar'){$('#id').value=$('#id').value||'reuters-china';$('#title').value=$('#title').value||'Reuters China / 路透中国';$('#group').value='News';$('#full_text').checked=false;$('#bilingual').checked=true;updateTranslationNote();}}else if(d.discovered_feed){$('#url').value=d.discovered_feed;}}catch(e){status(e.message)}};
+$('#probe').onclick=async()=>{const u=$('#url').value.trim();if(!u)return;try{status('Probing…');const d=await api('/admin/api/probe',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:u})});status(d);if(d.plugin_suggestion){$('#plugin').value=d.plugin_suggestion;if(d.plugin_suggestion==='reuters-radar'){$('#id').value=$('#id').value||'reuters-china';$('#title').value=$('#title').value||'Reuters China / 路透中国';$('#group').value='News';$('#full_text').checked=false;$('#bilingual').checked=true;updateFulltextControls();updateTranslationNote();}}else if(d.discovered_feed){$('#url').value=d.discovered_feed;}}catch(e){status(e.message)}};
 async function removeSource(id){if(!confirm('删除 '+id+'？'))return;try{const d=await api('/admin/api/sources/'+encodeURIComponent(id),{method:'DELETE'});status(d);await load();}catch(e){status(e.message)}}
 reset();Promise.all([loadPlugins(),load()]);
 `

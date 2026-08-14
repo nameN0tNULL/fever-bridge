@@ -11,14 +11,15 @@ import (
 )
 
 type Source struct {
-	ID        string
-	Title     string
-	URL       string
-	Group     string
-	FullText  bool
-	Selector  string
-	Plugin    string
-	Bilingual bool
+	ID             string
+	Title          string
+	URL            string
+	Group          string
+	FullText       bool
+	FullTextPlugin string
+	Selector       string
+	Plugin         string
+	Bilingual      bool
 }
 
 type Config struct {
@@ -79,6 +80,8 @@ func ParseYAML(r io.Reader) (Config, error) {
 				return Config{}, fmt.Errorf("line %d: full_text: %w", lineNo, err)
 			}
 			cur.FullText = b
+		case "fulltext_plugin":
+			cur.FullTextPlugin = v
 		case "selector":
 			cur.Selector = v
 		case "plugin":
@@ -120,6 +123,7 @@ func MarshalYAML(cfg Config) []byte {
 		fmt.Fprintf(&b, "    url: %s\n", quote(s.URL))
 		fmt.Fprintf(&b, "    group: %s\n", quote(s.Group))
 		fmt.Fprintf(&b, "    full_text: %t\n", s.FullText)
+		fmt.Fprintf(&b, "    fulltext_plugin: %s\n", quote(s.FullTextPlugin))
 		fmt.Fprintf(&b, "    selector: %s\n", quote(s.Selector))
 		fmt.Fprintf(&b, "    plugin: %s\n", quote(s.Plugin))
 		fmt.Fprintf(&b, "    bilingual: %t\n", s.Bilingual)

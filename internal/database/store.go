@@ -98,6 +98,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			url VARCHAR(2048) NOT NULL,
 			group_name VARCHAR(128) NOT NULL DEFAULT 'Subscriptions',
 			full_text BOOLEAN NOT NULL DEFAULT TRUE,
+			fulltext_plugin VARCHAR(128) NOT NULL DEFAULT '',
 			selector VARCHAR(512) NOT NULL DEFAULT '',
 			plugin VARCHAR(128) NOT NULL DEFAULT '',
 			bilingual BOOLEAN NOT NULL DEFAULT FALSE,
@@ -146,6 +147,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		`ALTER TABLE feed_items DROP COLUMN IF EXISTS content_html`,
 		`ALTER TABLE feed_items DROP COLUMN IF EXISTS guid`,
 		`ALTER TABLE feed_items DROP COLUMN IF EXISTS author`,
+		`ALTER TABLE sources ADD COLUMN IF NOT EXISTS fulltext_plugin VARCHAR(128) NOT NULL DEFAULT ''`,
 		`ALTER TABLE feed_items ADD COLUMN IF NOT EXISTS content_hash CHAR(64) NOT NULL DEFAULT ''`,
 		`ALTER TABLE feed_items ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
 		`CREATE INDEX IF NOT EXISTS feed_items_source_published_idx ON feed_items(source_id, published_at DESC, item_id DESC)`,
@@ -196,7 +198,7 @@ func (s *Store) LoadConfig(ctx context.Context) (config.Config, error) {
 		return config.Config{}, fmt.Errorf("PostgreSQL persistence is not configured")
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id,title,url,group_name,full_text,selector,plugin,bilingual
+		SELECT id,title,url,group_name,full_text,fulltext_plugin,selector,plugin,bilingual
 		FROM sources WHERE enabled=TRUE ORDER BY id`)
 	if err != nil {
 		return config.Config{}, err
@@ -205,7 +207,7 @@ func (s *Store) LoadConfig(ctx context.Context) (config.Config, error) {
 	var cfg config.Config
 	for rows.Next() {
 		var src config.Source
-		if err := rows.Scan(&src.ID, &src.Title, &src.URL, &src.Group, &src.FullText, &src.Selector, &src.Plugin, &src.Bilingual); err != nil {
+		if err := rows.Scan(&src.ID, &src.Title, &src.URL, &src.Group, &src.FullText, &src.FullTextPlugin, &src.Selector, &src.Plugin, &src.Bilingual); err != nil {
 			return config.Config{}, err
 		}
 		cfg.Sources = append(cfg.Sources, src)
@@ -226,14 +228,15 @@ func (s *Store) ReplaceSources(ctx context.Context, cfg config.Config) error {
 	for _, src := range cfg.Sources {
 		keep[src.ID] = true
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO sources(id,title,url,group_name,full_text,selector,plugin,bilingual,enabled,updated_at)
-			VALUES($1,$2,$3,$4,$5,$6,$7,$8,TRUE,NOW())
+			INSERT INTO sources(id,title,url,group_name,full_text,fulltext_plugin,selector,plugin,bilingual,enabled,updated_at)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE,NOW())
 			ON CONFLICT(id) DO UPDATE SET
 				title=EXCLUDED.title,url=EXCLUDED.url,group_name=EXCLUDED.group_name,
-				full_text=EXCLUDED.full_text,selector=EXCLUDED.selector,plugin=EXCLUDED.plugin,
+				full_text=EXCLUDED.full_text,fulltext_plugin=EXCLUDED.fulltext_plugin,
+				selector=EXCLUDED.selector,plugin=EXCLUDED.plugin,
 				bilingual=EXCLUDED.bilingual,enabled=TRUE,updated_at=NOW()`,
 			clip(src.ID, 64), clip(src.Title, 512), clip(src.URL, 2048), clip(src.Group, 128), src.FullText,
-			clip(src.Selector, 512), clip(src.Plugin, 128), src.Bilingual)
+			clip(src.FullTextPlugin, 128), clip(src.Selector, 512), clip(src.Plugin, 128), src.Bilingual)
 		if err != nil {
 			return err
 		}

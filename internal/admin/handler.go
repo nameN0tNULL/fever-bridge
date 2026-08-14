@@ -17,6 +17,7 @@ import (
 	"github.com/nameN0tNULL/fever-bridge/internal/catalog"
 	"github.com/nameN0tNULL/fever-bridge/internal/config"
 	"github.com/nameN0tNULL/fever-bridge/internal/fetch"
+	"github.com/nameN0tNULL/fever-bridge/internal/fulltext"
 	"github.com/nameN0tNULL/fever-bridge/internal/sourceplugins"
 )
 
@@ -58,7 +59,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.listSources(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/admin/api/plugins":
 		jsonResponse(w, map[string]any{
-			"plugins": sourceplugins.IDs(),
+			"plugins":                 sourceplugins.IDs(),
+			"fulltext_plugins":        fulltext.IDs(),
+			"default_fulltext_plugin": fulltext.DefaultPluginID(),
 			"translation_configured": strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != "" ||
 				strings.TrimSpace(os.Getenv("TRANSLATION_WEBHOOK_URL")) != "" ||
 				strings.TrimSpace(os.Getenv("AZURE_TRANSLATOR_KEY")) != "",
@@ -248,6 +251,17 @@ func validateSource(src config.Source) error {
 	if src.Plugin != "" {
 		if _, ok := sourceplugins.Get(src.Plugin); !ok {
 			return fmt.Errorf("unknown plugin %q", src.Plugin)
+		}
+	}
+	if src.FullTextPlugin != "" {
+		if !src.FullText {
+			return fmt.Errorf("full-text plugin requires full_text=true")
+		}
+		if src.Plugin != "" {
+			return fmt.Errorf("full-text plugin is only supported for generic RSS/Atom sources")
+		}
+		if _, ok := fulltext.Get(src.FullTextPlugin); !ok {
+			return fmt.Errorf("unknown full-text plugin %q", src.FullTextPlugin)
 		}
 	}
 	return nil
