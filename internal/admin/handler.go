@@ -277,11 +277,30 @@ func decodeJSON(r *http.Request, dst any) error {
 }
 
 func (h *Handler) probe(w http.ResponseWriter, r *http.Request) {
-	var req struct{ URL string `json:"url"` }
+	var req struct {
+		URL      string `json:"url"`
+		Mode     string `json:"mode"`
+		Plugin   string `json:"plugin"`
+		Selector string `json:"selector"`
+	}
 	if err := decodeJSON(r, &req); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
+	switch strings.TrimSpace(req.Mode) {
+	case "fulltext-candidates":
+		h.fulltextCandidates(w, r, req.URL)
+		return
+	case "fulltext-preview":
+		h.fulltextPreview(w, r, req.URL, req.Plugin, req.Selector)
+		return
+	case "":
+		// Continue with the normal URL/feed probe below.
+	default:
+		http.Error(w, "unknown probe mode", http.StatusBadRequest)
+		return
+	}
+
 	u, err := url.Parse(req.URL)
 	if err != nil || u.Host == "" {
 		http.Error(w, "invalid URL", 400)
@@ -348,6 +367,8 @@ func jsonResponse(w http.ResponseWriter, v any) {
 }
 
 func min(a, b int) int {
-	if a < b { return a }
+	if a < b {
+		return a
+	}
 	return b
 }
