@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log"
 	"net/http"
 	"os"
@@ -81,12 +82,43 @@ func main() {
 		log.Fatal(err)
 	}
 
-	handler := admin.New(
+	appHandler := admin.New(
 		srv.Handler(),
 		cat,
 		env("ADMIN_USERNAME", "admin"),
 		os.Getenv("ADMIN_PASSWORD"),
 	)
+
+	// Keep Render's health check lightweight and non-secret while making the
+	// selected persistence backend observable. Database connectivity failures
+	// are reported in JSON but do not turn the endpoint into a restart loop.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
+			payload := map[string]any{
+				"status":      "ok",
+				"persistence": cat.Backend(),
+			}
+			if db != nil && db.Enabled() {
+				ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+				stats, statsErr := db.Stats(ctx)
+				cancel()
+				if statsErr != nil {
+					payload["status"] = "degraded"
+					payload["database_ok"] = false
+				} else {
+					payload["database_ok"] = true
+					payload["database"] = stats
+				}
+			} else {
+				payload["database_ok"] = false
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(payload)
+			return
+		}
+		appHandler.ServeHTTP(w, r)
+	})
 
 	port := env("PORT", "8080")
 	addr := ":" + port
