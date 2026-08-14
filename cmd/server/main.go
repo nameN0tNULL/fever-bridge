@@ -10,7 +10,9 @@ import (
 
 	"github.com/nameN0tNULL/fever-bridge/internal/admin"
 	"github.com/nameN0tNULL/fever-bridge/internal/app"
+	"github.com/nameN0tNULL/fever-bridge/internal/catalog"
 	"github.com/nameN0tNULL/fever-bridge/internal/config"
+	"github.com/nameN0tNULL/fever-bridge/internal/database"
 	"github.com/nameN0tNULL/fever-bridge/internal/githubconfig"
 )
 
@@ -21,15 +23,17 @@ func main() {
 		log.Fatalf("load config: %v", err)
 	}
 
-	store := githubconfig.New(
+	githubStore := githubconfig.New(
 		os.Getenv("GITHUB_REPOSITORY"),
 		env("GITHUB_BRANCH", "main"),
 		env("GITHUB_CONFIG_PATH", configPath),
 		os.Getenv("GITHUB_TOKEN"),
 	)
-	if store.Enabled() {
+	// GitHub remains a migration/fallback source when PostgreSQL is not yet
+	// configured. Once DATABASE_URL is set, PostgreSQL becomes authoritative.
+	if githubStore.Enabled() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		data, _, loadErr := store.Load(ctx)
+		data, _, loadErr := githubStore.Load(ctx)
 		cancel()
 		if loadErr != nil {
 			log.Printf("GitHub config load failed; using deployed config: %v", loadErr)
@@ -40,22 +44,40 @@ func main() {
 		}
 	}
 
-	srv, err := app.New(cfg)
+	var db *database.Store
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		db, err = database.Open(ctx, dsn)
+		cancel()
+		if err != nil {
+			log.Fatalf("database startup failed: %v", err)
+		}
+		defer db.Close()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	cat, err := catalog.New(ctx, cfg, db, githubStore)
+	cancel()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	srv, err := app.New(cat, db)
 	if err != nil {
 		log.Fatal(err)
 	}
 
 	handler := admin.New(
 		srv.Handler(),
-		cfg,
-		store,
+		cat,
 		env("ADMIN_USERNAME", "admin"),
 		os.Getenv("ADMIN_PASSWORD"),
 	)
 
 	port := env("PORT", "8080")
 	addr := ":" + port
-	app.LogStartup(addr, cfg)
+	app.LogStartup(addr, cat.Config())
+	log.Printf("source persistence backend: %s", cat.Backend())
 	server := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Fatal(server.ListenAndServe())
 }
