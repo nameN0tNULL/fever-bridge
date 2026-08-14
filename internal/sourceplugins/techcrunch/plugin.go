@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	maxItems       = 10
-	workerCount    = 6
+	maxItems       = 6
+	workerCount    = 4
 	fullTextCutoff = 1200
 )
 
