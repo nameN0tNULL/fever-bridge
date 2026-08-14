@@ -21,6 +21,7 @@ jobs:
     env:
       BASE_URL: https://fever-bridge.onrender.com
       RSS_TOKEN: ${{ secrets.RENDER_RSS_TOKEN }}
+      TRANSLATOR_URL: https://feverbridge-translator.feverbridge-translator001.workers.dev/
     steps:
       - name: Verify RSS test secret
         shell: bash
@@ -28,12 +29,46 @@ jobs:
           set -euo pipefail
           test -n "$RSS_TOKEN"
 
+      - name: Verify TechCrunch upstream feed
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS --max-time 20 'https://techcrunch.com/feed/' -o /tmp/upstream.xml
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('/tmp/upstream.xml').getroot()
+          items = root.findall('./channel/item')
+          assert items, 'TechCrunch upstream contains no items'
+          ns = {'content': 'http://purl.org/rss/1.0/modules/content/'}
+          lengths = []
+          for item in items[:10]:
+              content = item.findtext('content:encoded', default='', namespaces=ns) or item.findtext('description') or ''
+              lengths.append(len(content))
+          print(f'TechCrunch upstream OK: {len(items)} item(s), first content lengths={lengths}')
+          PY
+
+      - name: Verify long-article translator deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS --max-time 20 "$TRANSLATOR_URL" -o /tmp/translator.json
+          python3 - <<'PY'
+          import json
+          with open('/tmp/translator.json', encoding='utf-8') as f:
+              data = json.load(f)
+          assert data.get('ok') is True, data
+          assert data.get('chunk_chars') == 900, data
+          assert data.get('chunk_concurrency') == 4, data
+          assert data.get('max_text_chars') == 48000, data
+          print('Translator long-article deployment OK')
+          PY
+
       - name: Wait for TechCrunch full-text bilingual feed
         shell: bash
         run: |
           set -euo pipefail
-          for i in $(seq 1 30); do
-            status=$(curl -sS -o /tmp/techcrunch.xml -w '%{http_code}' --max-time 60 \
+          for i in $(seq 1 10); do
+            status=$(curl -sS -o /tmp/techcrunch.xml -w '%{http_code}' --max-time 45 \
               "$BASE_URL/rss/$RSS_TOKEN/techcrunch.xml" || true)
             if [ "$status" = "200" ]; then
               if python3 - <<'PY'
@@ -59,9 +94,13 @@ jobs:
               then
                 exit 0
               fi
+            else
+              echo "production status=$status; response follows"
+              head -c 500 /tmp/techcrunch.xml || true
+              echo
             fi
             echo "TechCrunch feed not ready yet (attempt $i, status=$status)"
-            sleep 10
+            sleep 5
           done
           echo "TechCrunch production full-text bilingual feed did not become healthy"
           exit 1
