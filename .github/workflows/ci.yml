@@ -96,6 +96,44 @@ jobs:
           echo "Render did not expose the expected authenticated feed configuration"
           exit 1
 
+      - name: Verify production PostgreSQL persistence
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 48); do
+            if curl -fsS --max-time 20 "$BASE_URL/healthz" -o /tmp/health.json 2>/dev/null; then
+              if python3 - <<'PY'
+          import json
+          try:
+              with open('/tmp/health.json', encoding='utf-8') as f:
+                  data = json.load(f)
+          except Exception:
+              raise SystemExit(1)
+          assert data.get('status') == 'ok', data
+          assert data.get('persistence') == 'postgresql', data
+          assert data.get('database_ok') is True, data
+          db = data.get('database') or {}
+          assert int(db.get('database_bytes') or 0) > 0, db
+          assert int(db.get('sources') or 0) > 0, db
+          assert int(db.get('feed_items') or 0) >= 0, db
+          assert int(db.get('item_states') or 0) >= 0, db
+          print(
+              'PostgreSQL production OK: '
+              f"bytes={db.get('database_bytes')} sources={db.get('sources')} "
+              f"feed_items={db.get('feed_items')} item_states={db.get('item_states')}"
+          )
+          PY
+              then
+                exit 0
+              fi
+            fi
+            echo "PostgreSQL health metadata not ready yet (attempt $i)"
+            sleep 5
+          done
+          echo "Production did not report a healthy PostgreSQL persistence backend"
+          cat /tmp/health.json 2>/dev/null || true
+          exit 1
+
       - name: Verify public surface is closed
         shell: bash
         run: |
