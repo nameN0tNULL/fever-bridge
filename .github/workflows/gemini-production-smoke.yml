@@ -7,6 +7,7 @@ on:
       - internal/app/**
       - internal/translation/**
       - config/sources.yaml
+      - render.yaml
       - .github/workflows/gemini-production-smoke.yml
   workflow_dispatch:
 
@@ -97,7 +98,13 @@ jobs:
                 return 0
               fi
               if [[ "$result" == FAILED\|* ]]; then
-                echo "$label async job FAILED: ${result#FAILED|}"
+                detail="${result#FAILED|}"
+                if [[ "$detail" == *"gemini-2.5-flash-lite"* ]]; then
+                  echo "$label still on previous Render model during rollout (attempt $i)"
+                  sleep 5
+                  continue
+                fi
+                echo "$label async job FAILED: $detail"
                 return 1
               fi
               if [ "$result" = "PROCESSING" ]; then
