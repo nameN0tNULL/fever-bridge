@@ -7,39 +7,20 @@ services:
     startCommand: ./bin/fever-bridge
     healthCheckPath: /healthz
     envVars:
-      - key: ADMIN_USERNAME
-        value: admin
-      - key: ADMIN_PASSWORD
-        sync: false
-      - key: FEVER_USERNAME
-        value: rss
-      - key: FEVER_PASSWORD
-        sync: false
-      - key: RSS_TOKEN
-        sync: false
-      - key: DATABASE_URL
-        sync: false
+      # Render generates this secret; copy it from Environment into /setup/.
+      - key: SETUP_TOKEN
+        generateValue: true
       - key: GITHUB_REPOSITORY
         value: nameN0tNULL/fever-bridge
       - key: GITHUB_BRANCH
         value: main
       - key: GITHUB_CONFIG_PATH
         value: config/sources.yaml
-      - key: GITHUB_TOKEN
-        sync: false
       - key: FULLTEXT_PLUGIN
         value: morss-lite
-      - key: GEMINI_API_KEY
-        sync: false
       - key: GEMINI_MODEL
         value: gemini-3.1-flash-lite
-      - key: TRANSLATION_WEBHOOK_URL
-        sync: false
-      - key: TRANSLATION_WEBHOOK_TOKEN
-        sync: false
-      - key: AZURE_TRANSLATOR_KEY
-        sync: false
-      - key: AZURE_TRANSLATOR_REGION
-        sync: false
-      - key: AZURE_TRANSLATOR_ENDPOINT
-        sync: false
+      # Set DATABASE_URL, or PGHOST / PGPORT / PGDATABASE / PGUSER /
+      # PGPASSWORD / PGSSLMODE manually in the Render Environment page.
+      # Optional: GEMINI_API_KEY and the existing translation fallback secrets.
+      # Do not declare secret values here; they must remain in Render.
