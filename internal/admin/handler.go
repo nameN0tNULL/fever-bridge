@@ -12,6 +12,8 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
+	"time"
 	"strings"
 
 	"github.com/nameN0tNULL/fever-bridge/internal/catalog"
@@ -28,14 +30,15 @@ type Handler struct {
 	adminUser string
 	adminPass string
 	verify func(string, string) bool
+	limit *authLimiter
 }
 
 func New(next http.Handler, cat *catalog.Catalog, user, pass string) http.Handler {
-	return &Handler{next: next, catalog: cat, fetch: fetch.New(), adminUser: user, adminPass: pass}
+	return &Handler{next: next, catalog: cat, fetch: fetch.New(), adminUser: user, adminPass: pass, limit: newAuthLimiter()}
 }
 
 func NewWithVerifier(next http.Handler, cat *catalog.Catalog, verify func(string, string) bool) http.Handler {
-	return &Handler{next: next, catalog: cat, fetch: fetch.New(), verify: verify}
+	return &Handler{next: next, catalog: cat, fetch: fetch.New(), verify: verify, limit: newAuthLimiter()}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -43,9 +46,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.next.ServeHTTP(w, r)
 		return
 	}
-	if !h.authorized(r) {
-		w.Header().Set("WWW-Authenticate", `Basic realm="FeverBridge Admin"`)
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	w.Header().Set("Cache-Control", "no-store")
+	if _, _, ok := r.BasicAuth(); !ok {
+		// The initial browser challenge is not a failed password attempt.
+		h.unauthorized(w)
+		return
+	}
+	peer := authPeer(r)
+	if retry := h.limit.retry(peer); retry > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		http.Error(w, "Too many sign-in attempts. Try again later.", http.StatusTooManyRequests)
+		return
+	}
+	select {
+	case h.limit.slots <- struct{}{}:
+	default:
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "Sign-in busy. Try again shortly.", http.StatusTooManyRequests)
+		return
+	}
+	authorized := h.authorized(r)
+	h.limit.record(peer, authorized)
+	<-h.limit.slots
+	if !authorized {
+		h.unauthorized(w)
 		return
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -60,6 +84,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == "/admin/app.js":
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		io.WriteString(w, appJS)
+	case r.Method == http.MethodGet && r.URL.Path == "/admin/api/status":
+		h.runtimeStatus(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/admin/api/sources":
 		h.listSources(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/admin/api/plugins":
@@ -82,6 +108,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (h *Handler) unauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", `Basic realm="FeverBridge Admin"`)
+	http.Error(w, "Unauthorized", http.StatusUnauthorized)
+}
+
+func (h *Handler) runtimeStatus(w http.ResponseWriter, r *http.Request) {
+	status := map[string]any{"status": "ok", "persistence": "memory", "database_ok": false}
+	if h.catalog != nil {
+		status["persistence"] = h.catalog.Backend()
+		if db := h.catalog.Database(); db != nil && db.Enabled() {
+			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			defer cancel()
+			stats, err := db.Stats(ctx)
+			if err != nil {
+				status["status"] = "degraded"
+			} else {
+				status["database_ok"] = true
+				status["database"] = stats
+			}
+		}
+	}
+	jsonResponse(w, status)
 }
 
 func (h *Handler) authorized(r *http.Request) bool {

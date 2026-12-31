@@ -5,7 +5,7 @@
 > 文档基线日期：2026-08-14  
 > GitHub：`nameN0tNULL/fever-bridge`  
 > 本文核对的 `main` commit：`401d98a4068216de7e154b2bdc8af39e6262b0de`  
-> 生产地址：`https://fever-bridge.onrender.com`  
+> 生产地址：`https://YOUR-SERVICE.onrender.com`  
 > 部署：Render Free Web Service  
 > 持久化：Aiven PostgreSQL（1 GB 免费层，当前作为权威配置/状态存储）  
 > 主翻译：Gemini standard `generateContent` API  
@@ -323,42 +323,15 @@ type Source struct {
 
 ## 6.1 `/healthz`
 
-由 `cmd/server/main.go` 外层 handler 实际接管。
-
-返回安全 JSON，例如：
+由 `cmd/server/main.go` 外层 handler 实际接管。公开接口只返回总体状态：
 
 ```json
-{
-  "status": "ok",
-  "persistence": "postgresql",
-  "database_ok": true,
-  "database": {
-    "database_bytes": 8443583,
-    "sources": 7,
-    "feed_items": 74,
-    "item_states": 0
-  }
-}
+{"status":"ok"}
 ```
 
-不会输出：
-
-- DATABASE_URL
-- host
-- username
-- password
-- Aiven token
-
-最后一次已记录的生产验证快照约为：
-
-```text
-database_bytes ≈ 8.44 MB
-sources = 7
-feed_items = 74
-item_states = 0
-```
-
-这是 2026-08-14 的验证快照，不应当被当作永久当前值。
+数据库异常时返回 `degraded`，等待初始化时返回 `setup_required`。
+容量、订阅数量、文章数量和译文统计仅在管理员认证后的
+`/admin/api/status` 及管理后台显示。不得输出连接串、数据库地址、用户名、密码或任何密钥。
 
 ## 6.2 `/admin/`
 
@@ -393,7 +366,7 @@ DELETE /admin/api/sources/<id>
 Fever API endpoint：
 
 ```text
-https://fever-bridge.onrender.com/fever/
+https://YOUR-SERVICE.onrender.com/fever/
 ```
 
 认证规则：
@@ -1708,7 +1681,7 @@ row counts
 database storage bytes=... sources=... feed_items=... item_states=...
 ```
 
-生产 `/healthz` 也会暴露非敏感 stats。
+公开 `/healthz` 仅提供总体状态；详细统计仅通过已认证的 `/admin/api/status`。
 
 ---
 
@@ -2016,7 +1989,7 @@ Push main 后：
 
 - 等 Render 部署。
 - Fever auth + feeds/groups。
-- `/healthz` 必须是 `persistence=postgresql`。
+- `/healthz` 只返回 `status=ok`；通过管理员状态接口确认 PostgreSQL 持久化。
 - DB 必须 `database_ok=true`。
 - root 必须 404。
 - admin 未认证必须 401。

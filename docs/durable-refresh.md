@@ -35,7 +35,8 @@ by Actions capacity, and uses the repository's included Actions minutes.
 3. Create a repository variable RSS_REFRESH_ENABLED with value true.
 4. Run "Refresh RSS" manually once under Actions. HTTP 202 means due work was
    queued, not that all article processing is complete. Inspect the admin page
-   and /healthz counters for complete/pending articles.
+   and its authenticated /admin/api/status endpoint for complete/pending articles.
+   Public /healthz reports only overall status.
 
 Disable the schedule by removing RSS_REFRESH_ENABLED. No paid Render resource
 is created. For hard timing guarantees use separately authorized always-on or

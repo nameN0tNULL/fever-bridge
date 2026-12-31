@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -387,7 +390,25 @@ func (s *Server) translateFallback(ctx context.Context, docs []translation.Batch
 	return out
 }
 
+var sensitiveURL = regexp.MustCompile(`(?i)(https?|postgres(ql)?|mysql|redis|mongodb(\+srv)?)://[^\s<>"']+`)
+var sensitiveBearer = regexp.MustCompile(`(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+`)
+
 func safeJobError(value string) string {
+	// Keep diagnostics useful but never propagate URL credentials, bearer
+	// headers, or configured secret values into logs or persisted job errors.
+	for _, name := range []string{
+		"DATABASE_URL", "PGPASSWORD", "ADMIN_PASSWORD", "FEVER_PASSWORD",
+		"RSS_TOKEN", "REFRESH_TOKEN", "SETUP_TOKEN", "GITHUB_TOKEN",
+		"GEMINI_API_KEY", "AZURE_TRANSLATOR_KEY", "TRANSLATION_WEBHOOK_TOKEN",
+	} {
+		if secret := os.Getenv(name); secret != "" {
+			value = strings.ReplaceAll(value, secret, "[redacted]")
+			value = strings.ReplaceAll(value, url.QueryEscape(secret), "[redacted]")
+			value = strings.ReplaceAll(value, url.PathEscape(secret), "[redacted]")
+		}
+	}
+	value = sensitiveURL.ReplaceAllString(value, "[URL redacted]")
+	value = sensitiveBearer.ReplaceAllString(value, "Bearer [redacted]")
 	value = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(value, "\r", " "), "\n", " "))
 	const maxRunes = 600
 	runes := []rune(value)

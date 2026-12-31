@@ -125,6 +125,7 @@ func securityHeaders(next http.Handler) http.Handler {
 
 func (s *Server) adminAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		u, p, ok := r.BasicAuth()
 		if !ok || !s.validAdmin(u, p) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="FeverBridge Admin"`)
@@ -175,6 +176,7 @@ func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) fever(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "bad request", 400)
 		return
@@ -364,6 +366,7 @@ func (s *Server) sourceByFeedID(id int64) *config.Source {
 }
 
 func (s *Server) rss(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	if len(parts) != 3 || parts[0] != "rss" || !s.validRSS(parts[1]) {
 		http.NotFound(w, r)

@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
 	"html/template"
 	"log"
 	"net/http"
@@ -49,11 +48,7 @@ func (g *setupGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/healthz":
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":"setup_required", "initialized":false,
-			"database_ok":g.db != nil && g.db.Enabled(), "persistence":"pending",
-		})
+		writePublicHealth(w, "setup_required")
 	case r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/setup"):
 		http.Redirect(w,r,"/setup/",http.StatusSeeOther)
 	case r.Method == http.MethodGet && r.URL.Path == "/setup/":

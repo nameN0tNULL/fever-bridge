@@ -90,6 +90,12 @@ func (s *Store) Close() error {
 
 func (s *Store) Enabled() bool { return s != nil && s.db != nil }
 
+// Ping checks connectivity without exposing or querying database statistics.
+func (s *Store) Ping(ctx context.Context) error {
+	if !s.Enabled() { return fmt.Errorf("PostgreSQL persistence is not configured") }
+	return s.db.PingContext(ctx)
+}
+
 func (s *Store) migrate(ctx context.Context) error {
 	statements := []string{
 		`CREATE TABLE IF NOT EXISTS feverbridge_credentials (

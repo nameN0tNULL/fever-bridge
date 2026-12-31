@@ -68,6 +68,7 @@ jobs:
           print(hashlib.md5(raw.encode()).hexdigest())
           PY
           )
+          echo "::add-mask::$API_KEY"
 
           for i in $(seq 1 48); do
             if curl -fsS --max-time 30 -X POST \
@@ -78,13 +79,13 @@ jobs:
           import json
           with open('/tmp/fever-feeds.json', encoding='utf-8') as f:
               data = json.load(f)
-          assert data.get('api_version') == 3, data
-          assert data.get('auth') == 1, data
+          assert data.get('api_version') == 3, 'Unexpected API version'
+          assert data.get('auth') == 1, 'Fever authentication failed'
           feeds = data.get('feeds') or []
           groups = data.get('groups') or []
-          assert any(feed.get('url') == 'https://go.dev/blog/feed.atom' for feed in feeds), feeds
-          assert any(feed.get('url') == 'https://www.reuters.com/world/china/' for feed in feeds), feeds
-          assert groups, data
+          assert any(feed.get('url') == 'https://go.dev/blog/feed.atom' for feed in feeds), 'Expected source missing'
+          assert any(feed.get('url') == 'https://www.reuters.com/world/china/' for feed in feeds), 'Expected source missing'
+          assert groups, 'Missing groups'
           print(f"Authenticated Fever OK: {len(feeds)} feed(s), {len(groups)} group(s)")
           PY
               then
@@ -97,7 +98,7 @@ jobs:
           echo "Render did not expose the expected authenticated feed configuration"
           exit 1
 
-      - name: Verify production PostgreSQL persistence
+      - name: Verify production health without exposing private statistics
         shell: bash
         run: |
           set -euo pipefail
@@ -105,34 +106,19 @@ jobs:
             if curl -fsS --max-time 20 "$BASE_URL/healthz" -o /tmp/health.json 2>/dev/null; then
               if python3 - <<'PY'
           import json
-          try:
-              with open('/tmp/health.json', encoding='utf-8') as f:
-                  data = json.load(f)
-          except Exception:
-              raise SystemExit(1)
-          assert data.get('status') == 'ok', data
-          assert data.get('persistence') == 'postgresql', data
-          assert data.get('database_ok') is True, data
-          db = data.get('database') or {}
-          assert int(db.get('database_bytes') or 0) > 0, db
-          assert int(db.get('sources') or 0) > 0, db
-          assert int(db.get('feed_items') or 0) >= 0, db
-          assert int(db.get('item_states') or 0) >= 0, db
-          print(
-              'PostgreSQL production OK: '
-              f"bytes={db.get('database_bytes')} sources={db.get('sources')} "
-              f"feed_items={db.get('feed_items')} item_states={db.get('item_states')}"
-          )
+          with open('/tmp/health.json', encoding='utf-8') as f:
+              data = json.load(f)
+          assert data == {'status': 'ok'}, 'Public health missing or too detailed'
+          print('Public health OK')
           PY
               then
                 exit 0
               fi
             fi
-            echo "PostgreSQL health metadata not ready yet (attempt $i)"
+            echo "Minimal health endpoint not ready yet (attempt $i)"
             sleep 5
           done
-          echo "Production did not report a healthy PostgreSQL persistence backend"
-          cat /tmp/health.json 2>/dev/null || true
+          echo "Production did not report minimal healthy status"
           exit 1
 
       - name: Verify public surface is closed
@@ -144,6 +130,8 @@ jobs:
           rss_status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$BASE_URL/rss/invalid-token/go-blog.xml")
           test "$root_status" = "404"
           test "$admin_status" = "401"
+          stats_status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$BASE_URL/admin/api/status")
+          test "$stats_status" = "401"
           test "$rss_status" = "404"
           echo "root=$root_status admin=$admin_status invalid_rss=$rss_status"
 
@@ -159,8 +147,8 @@ jobs:
           import json
           with open('/tmp/fever-invalid.json', encoding='utf-8') as f:
               data = json.load(f)
-          assert data.get('api_version') == 3, data
-          assert data.get('auth') == 0, data
+          assert data.get('api_version') == 3, 'Unexpected API version'
+          assert data.get('auth') == 0, 'Invalid key was not rejected'
           print('Fever invalid-key rejection OK')
           PY
 
@@ -174,6 +162,7 @@ jobs:
           print(hashlib.md5(raw.encode()).hexdigest())
           PY
           )
+          echo "::add-mask::$API_KEY"
           curl -fsS --max-time 90 -X POST \
             -H 'Content-Type: application/x-www-form-urlencoded' \
             --data-urlencode "api_key=$API_KEY" \
@@ -182,10 +171,10 @@ jobs:
           import json
           with open('/tmp/fever-items.json', encoding='utf-8') as f:
               data = json.load(f)
-          assert data.get('auth') == 1, data
+          assert data.get('auth') == 1, 'Fever authentication failed'
           items = data.get('items') or []
-          assert items, data
-          assert all(item.get('id') and item.get('title') for item in items), items[:3]
+          assert items, 'Missing items'
+          assert all(item.get('id') and item.get('title') for item in items), 'Invalid item metadata'
           print(f"Fever item pull OK: {len(items)} item(s)")
           PY
 

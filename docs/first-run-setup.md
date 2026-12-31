@@ -31,15 +31,15 @@ seed for a new PostgreSQL database; no old history is needed.
    `/rss/<token>/<source-id>.xml`. Initialization is atomically locked
    in PostgreSQL, so future startups reuse the saved verifiers.
 
-`/healthz` responds with `status: "setup_required"`, `initialized: false`
-while waiting for configuration, but the setup page remains reachable. When
-initialization completes, the normal routes are enabled and status is
-`ok` with `initialized: true` and `database_ok: true`. No authentication
+`/healthz` responds with `{"status":"setup_required"}` while waiting for
+configuration, but the setup page remains reachable. When initialization
+completes the public status is `{"status":"ok"}`; detailed database status
+is available after administrator authentication at `/admin/api/status`. No authentication
 password or bearer token is persisted in plaintext. Existing environment-based
 installations continue to work, but database-backed credentials take precedence.
 
 For bilingual feeds set `GEMINI_API_KEY` (default model
-`gemini-3.1-flash-lite`) in Render Environment, or use another supported
+`gemini-3.5-flash-lite`) in Render Environment, or use another supported
 translation provider. Without a translation provider, bilingual processing
 may not complete. A new database begins with the seven repository sources.
 

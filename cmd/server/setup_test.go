@@ -46,7 +46,7 @@ func TestSetupWaitingForDatabase(t *testing.T) {
 	test("GET","/rss/invalid/go-blog.xml",404)
 	h:=test("GET","/healthz",200)
 	var payload map[string]any
-	if err:=json.Unmarshal(h.Body.Bytes(),&payload);err!=nil||payload["initialized"]!=false||payload["status"]!="setup_required" { t.Fatal("unexpected setup health") }
+	if err:=json.Unmarshal(h.Body.Bytes(),&payload);err!=nil||len(payload)!=1||payload["status"]!="setup_required" { t.Fatal("unexpected setup health") }
 	g.ready=http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){http.NotFound(w,r)})
 	test("GET","/setup/",404)
 }
