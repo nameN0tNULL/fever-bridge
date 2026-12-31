@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/xml"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -18,7 +19,7 @@ import (
 
 const (
 	processedSourceTTL = 10 * time.Minute
-	jobRetryDelay      = 20 * time.Second
+	jobRetryDelay      = 2 * time.Minute
 	jobTimeout         = 12 * time.Minute
 	fullTextWorkers    = 6
 	fallbackWorkers    = 3
@@ -40,6 +41,8 @@ type sourceJob struct {
 	readyUntil time.Time
 	retryAt    time.Time
 	lastErr    string
+	failures int
+	restored bool
 }
 
 type sourceJobView struct {
@@ -52,10 +55,11 @@ type sourceJobView struct {
 type sourceJobs struct {
 	mu   sync.Mutex
 	jobs map[string]*sourceJob
+	slots chan struct{}
 }
 
 func newSourceJobs() *sourceJobs {
-	return &sourceJobs{jobs: map[string]*sourceJob{}}
+	return &sourceJobs{jobs: map[string]*sourceJob{},slots:make(chan struct{},2)}
 }
 
 // getOrStart implements stale-while-revalidate. The first request starts a
@@ -63,6 +67,10 @@ func newSourceJobs() *sourceJobs {
 // ready result, readers keep receiving the last ready value while an expired
 // value refreshes in the background.
 func (j *sourceJobs) getOrStart(key string, runner func(context.Context) (feed.Parsed, error)) sourceJobView {
+	return j.getOrStartTTL(key,processedSourceTTL,runner)
+}
+
+func (j *sourceJobs) getOrStartTTL(key string,ttl time.Duration, runner func(context.Context) (feed.Parsed, error)) sourceJobView {
 	now := time.Now()
 	j.mu.Lock()
 	entry := j.jobs[key]
@@ -79,7 +87,7 @@ func (j *sourceJobs) getOrStart(key string, runner func(context.Context) (feed.P
 		}
 		entry.state = jobProcessing
 		j.mu.Unlock()
-		go j.run(key, runner)
+		go j.run(key,ttl, runner)
 		return view
 	}
 
@@ -97,11 +105,12 @@ func (j *sourceJobs) getOrStart(key string, runner func(context.Context) (feed.P
 	entry.state = jobProcessing
 	view := sourceJobView{Ready: false, State: jobProcessing, LastErr: entry.lastErr}
 	j.mu.Unlock()
-	go j.run(key, runner)
+	go j.run(key,ttl, runner)
 	return view
 }
 
-func (j *sourceJobs) run(key string, runner func(context.Context) (feed.Parsed, error)) {
+func (j *sourceJobs) run(key string,ttl time.Duration, runner func(context.Context) (feed.Parsed, error)) {
+	if j.slots!=nil{j.slots<-struct{}{};defer func(){<-j.slots}()}
 	ctx, cancel := context.WithTimeout(context.Background(), jobTimeout)
 	defer cancel()
 	parsed, err := runner(ctx)
@@ -115,22 +124,49 @@ func (j *sourceJobs) run(key string, runner func(context.Context) (feed.Parsed, 
 		j.jobs[key] = entry
 	}
 	if err != nil {
-		entry.lastErr = err.Error()
-		if entry.hasReady {
-			entry.state = jobReady
-			entry.readyUntil = now.Add(jobRetryDelay)
-			return
-		}
-		entry.state = jobFailed
-		entry.retryAt = now.Add(jobRetryDelay)
+		entry.failures++
+		entry.lastErr = safeJobError(err.Error())
+		// Partial progress is publishable; on a total failure keep prior data.
+		if len(parsed.Items)>0{entry.parsed=cloneParsed(parsed);entry.hasReady=true}
+		entry.state=jobFailed
+		entry.retryAt=now.Add(backoff(entry.failures))
+		entry.readyUntil=entry.retryAt
 		return
 	}
+	entry.failures=0
 	entry.parsed = cloneParsed(parsed)
 	entry.hasReady = true
 	entry.state = jobReady
-	entry.readyUntil = now.Add(processedSourceTTL)
+	entry.readyUntil = now.Add(ttl)
 	entry.retryAt = time.Time{}
 	entry.lastErr = ""
+}
+
+func backoff(failures int)time.Duration{
+	d:=jobRetryDelay
+	for i:=1;i<failures&&d<30*time.Minute;i++{d*=2}
+	if d>30*time.Minute{return 30*time.Minute};return d
+}
+
+func (j *sourceJobs) retryDelay(key string)time.Duration{
+	j.mu.Lock();defer j.mu.Unlock();if e:=j.jobs[key];e!=nil{return backoff(e.failures+1)};return jobRetryDelay
+}
+
+func (j *sourceJobs) beginRestore(key string)bool{
+	j.mu.Lock();defer j.mu.Unlock()
+	e:=j.jobs[key];if e==nil{e=&sourceJob{state:jobIdle};j.jobs[key]=e}
+	if e.restored{return false};e.restored=true;return true
+}
+
+func (j *sourceJobs) seedReady(key string,p feed.Parsed){
+	if len(p.Items)==0{return}
+	j.mu.Lock();defer j.mu.Unlock()
+	e:=j.jobs[key];if e!=nil&&!e.hasReady{e.parsed=cloneParsed(p);e.hasReady=true}
+}
+
+func (j *sourceJobs) prune(active map[string]bool){
+	j.mu.Lock();defer j.mu.Unlock()
+	for key,e:=range j.jobs{if !active[key]&&e.state!=jobProcessing{delete(j.jobs,key)}}
 }
 
 func cloneParsed(in feed.Parsed) feed.Parsed {
@@ -153,47 +189,31 @@ func selectedFulltextPlugin(src config.Source) string {
 }
 
 func (s *Server) processedSource(ctx context.Context, src config.Source) sourceJobView {
-	if s.jobs == nil {
-		s.jobs = newSourceJobs()
+	// Restore the last published snapshot before doing any upstream work.
+	key:=sourceJobKey(src)
+	if s.db!=nil&&s.db.Enabled()&&s.jobs.beginRestore(key){
+		readCtx,cancel:=context.WithTimeout(ctx,3*time.Second)
+		work,err:=s.db.LoadSourceWork(readCtx,src.ID,key)
+		cancel()
+		if err==nil{trimWork(&work,time.Now());s.jobs.seedReady(key,publishedWork(work))}
 	}
-	// Full article bodies and translations are intentionally memory-only. The
-	// durable source_state table is used for status/history, not to pretend that
-	// a READY body survived a Render restart. A configuration fingerprint is
-	// part of the memory key so an Admin edit takes effect immediately.
-	key := sourceJobKey(src)
-	return s.jobs.getOrStart(key, func(jobCtx context.Context) (feed.Parsed, error) {
-		if s.db != nil && s.db.Enabled() {
-			persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = s.db.MarkProcessing(persistCtx, src.ID)
+	return s.jobs.getOrStartTTL(key,sourceRefreshInterval(src),func(jobCtx context.Context)(feed.Parsed,error){
+		if s.db!=nil&&s.db.Enabled(){
+			persistCtx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+			_ = s.db.MarkProcessing(persistCtx,src.ID)
 			cancel()
 		}
-
-		parsed, err := s.buildProcessedSource(jobCtx, src)
-		if err != nil {
-			s.persistJobFailure(src.ID, err)
-			return feed.Parsed{}, err
-		}
-		if s.db != nil && s.db.Enabled() {
-			persistCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			err = s.db.SaveProcessedSource(persistCtx, src, parsed, time.Now().UTC().Add(processedSourceTTL))
-			cancel()
-			if err != nil {
-				err = fmt.Errorf("persist processed source: %w", err)
-				s.persistJobFailure(src.ID, err)
-				return feed.Parsed{}, err
+		p,err:=s.refreshSource(jobCtx,src,key)
+		if err!=nil {
+			if s.db!=nil&&s.db.Enabled(){
+				persistCtx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+				_ = s.db.MarkFailed(persistCtx,src.ID,safeJobError(err.Error()),s.jobs.retryDelay(key))
+				cancel()
 			}
-		}
-		return parsed, nil
+			log.Printf("refresh %s incomplete: %s",src.ID,safeJobError(err.Error()))
+		}else{log.Printf("refresh %s ready: %d article(s)",src.ID,len(p.Items))}
+		return p,err
 	})
-}
-
-func (s *Server) persistJobFailure(sourceID string, err error) {
-	if s.db == nil || !s.db.Enabled() || err == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = s.db.MarkFailed(ctx, sourceID, err.Error(), jobRetryDelay)
-	cancel()
 }
 
 func (s *Server) buildProcessedSource(ctx context.Context, src config.Source) (feed.Parsed, error) {
@@ -235,10 +255,13 @@ func (s *Server) fillFullText(ctx context.Context, src config.Source, items []fe
 			defer wg.Done()
 			for index := range jobs {
 				it := items[index]
+				if it.FullTextState=="oversize"{results<-result{index:index,item:it};continue}
+				it.FullTextState="failed"
 				if strings.TrimSpace(it.URL) != "" {
 					if data, finalURL, err := s.cachedGet(ctx, it.URL); err == nil {
 						if body, extractErr := fulltext.ExtractWith(pluginID, data, finalURL, src.Selector); extractErr == nil && strings.TrimSpace(body) != "" {
 							it.Content = strings.TrimSpace(body)
+								it.FullTextState="ready"
 						}
 						if finalURL != "" {
 							it.URL = finalURL
