@@ -137,6 +137,7 @@ func readyHandler(cat *catalog.Catalog, db *database.Store, cred *database.Crede
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.StartRefreshScheduler()
 		if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
 			payload := map[string]any{"status":"ok", "persistence":cat.Backend(), "initialized":true}
 			if db != nil && db.Enabled() {
