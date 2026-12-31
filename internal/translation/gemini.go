@@ -3,6 +3,8 @@ package translation
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,13 +12,15 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
+	"sync"
 	"strings"
 	"time"
 	"unicode"
 )
 
 const (
-	defaultGeminiModel   = "gemini-3.1-flash-lite"
+	defaultGeminiModel   = "gemini-3.5-flash-lite"
 	geminiChunkRunes     = 8000
 	geminiPackRunes      = 28000
 	geminiMaxOutputToken = 65536
@@ -43,11 +47,21 @@ type BatchDocument struct {
 // Gemini calls the standard generateContent endpoint. FeverBridge provides the
 // asynchronous job lifecycle; Google's paid Batch API is intentionally not
 // required, so this works with the standard Gemini free tier when available.
+type ChunkCache interface {
+	LoadTranslationChunks(context.Context, []string) (map[string]string,error)
+	SaveTranslationChunks(context.Context, map[string]string) error
+}
+
 type Gemini struct {
 	APIKey   string
 	Model    string
 	Endpoint string
 	HTTP     *http.Client
+	Cache    ChunkCache
+	requestSlots chan struct{}
+	rateMu sync.Mutex
+	nextRequest time.Time
+	interval time.Duration
 }
 
 func GeminiFromEnv() *Gemini {
@@ -59,7 +73,10 @@ func GeminiFromEnv() *Gemini {
 	if model == "" {
 		model = defaultGeminiModel
 	}
+	rpm:=6
+	if n,err:=strconv.Atoi(os.Getenv("GEMINI_RPM"));err==nil&&n>0&&n<=60{rpm=n}
 	return &Gemini{
+		requestSlots:make(chan struct{},1), interval:time.Minute/time.Duration(rpm),
 		APIKey: key,
 		Model:  model,
 		HTTP:   &http.Client{Timeout: 90 * time.Second},
@@ -123,17 +140,34 @@ func (g *Gemini) TranslateBatchHTML(ctx context.Context, docs []BatchDocument, s
 	}
 
 	translatedChunks := map[string]string{}
-	packs := packGeminiTasks(tasks, geminiPackRunes)
+	keysByID:=make(map[string]string,len(tasks))
+	keys:=make([]string,0,len(tasks))
+	for _,t:=range tasks{
+		h:=sha256.Sum256([]byte("translation-v2\x00"+g.Model+"\x00"+sourceLang+"\x00"+targetLang+"\x00"+t.Text))
+		key:=hex.EncodeToString(h[:]); keysByID[t.ID]=key; keys=append(keys,key)
+	}
+	cached:=map[string]string{}
+	if g.Cache!=nil{
+		if got,err:=g.Cache.LoadTranslationChunks(ctx,keys);err==nil{cached=got}
+	}
+	missing:=make([]geminiTask,0,len(tasks))
+	for _,t:=range tasks{if v:=cached[keysByID[t.ID]];strings.TrimSpace(v)!=""{translatedChunks[t.ID]=v}else{missing=append(missing,t)}}
+	packs := packGeminiTasks(missing, geminiPackRunes)
 	var firstErr error
 	for _, pack := range packs {
 		out, err := g.translatePack(ctx, pack, sourceLang, targetLang)
-		if err != nil {
-			firstErr = err
-			break
+		completed:=map[string]string{}
+		for id,text:=range out{
+			translatedChunks[id]=text
+			if key:=keysByID[id];key!=""{completed[key]=text}
 		}
-		for id, text := range out {
-			translatedChunks[id] = text
+		if g.Cache!=nil&&len(completed)>0 {
+			// Save completed chunks even if the request context just expired.
+			saveCtx,cancel:=context.WithTimeout(context.WithoutCancel(ctx),5*time.Second)
+			_ = g.Cache.SaveTranslationChunks(saveCtx,completed)
+			cancel()
 		}
+		if err != nil {if firstErr==nil{firstErr=err};if !isOutputError(err)||ctx.Err()!=nil{break}}
 	}
 
 	results := map[string]string{}
@@ -166,7 +200,35 @@ func (g *Gemini) TranslateBatchHTML(ctx context.Context, docs []BatchDocument, s
 	return results, nil
 }
 
-func (g *Gemini) translatePack(ctx context.Context, tasks []geminiTask, sourceLang, targetLang string) (map[string]string, error) {
+func isOutputError(err error)bool{
+	if err==nil{return false}
+	m:=err.Error()
+	return strings.Contains(m,"Gemini omitted")||strings.Contains(m,"Gemini incomplete generation")||strings.Contains(m,"Gemini structured output")||strings.Contains(m,"Gemini returned no candidate")||strings.Contains(m,"Gemini returned empty candidate")
+}
+
+func (g *Gemini) translatePack(ctx context.Context,tasks []geminiTask,sourceLang,targetLang string)(map[string]string,error){
+	got,err:=g.translatePackRequest(ctx,tasks,sourceLang,targetLang)
+	if err==nil||ctx.Err()!=nil{return got,err}
+	if len(got)==0{
+		if !isOutputError(err)||len(tasks)<=1{return got,err}
+		// Isolate a malformed or blocked article from unrelated documents.
+		left,leftErr:=g.translatePack(ctx,tasks[:len(tasks)/2],sourceLang,targetLang)
+		right,rightErr:=g.translatePack(ctx,tasks[len(tasks)/2:],sourceLang,targetLang)
+		if left==nil{left=map[string]string{}}
+		for id,v:=range right{left[id]=v}
+		if leftErr!=nil{return left,leftErr};return left,rightErr
+	}
+	missing:=make([]geminiTask,0)
+	for _,t:=range tasks{if got[t.ID]==""{missing=append(missing,t)}}
+	if len(missing)==0{return got,nil}
+	retry,retryErr:=g.translatePackRequest(ctx,missing,sourceLang,targetLang)
+	for id,v:=range retry{got[id]=v}
+	if len(got)==len(tasks){return got,nil}
+	if retryErr!=nil{return got,retryErr}
+	return got,err
+}
+
+func (g *Gemini) translatePackRequest(ctx context.Context, tasks []geminiTask, sourceLang, targetLang string) (map[string]string, error) {
 	inputJSON, err := json.Marshal(tasks)
 	if err != nil {
 		return nil, err
@@ -212,6 +274,7 @@ func (g *Gemini) translatePack(ctx context.Context, tasks []geminiTask, sourceLa
 			return result, nil
 		}
 		lastErr = err
+		if len(result)>0 {return result,err}
 		if !retry || attempt >= len(geminiRetryDelays) {
 			break
 		}
@@ -226,7 +289,28 @@ func (g *Gemini) translatePack(ctx context.Context, tasks []geminiTask, sourceLa
 	return nil, lastErr
 }
 
+func (g *Gemini) waitRequest(ctx context.Context)(func(),error){
+	if g.requestSlots==nil{return func(){},nil}
+	select{case g.requestSlots<-struct{}{}:case <-ctx.Done():return nil,ctx.Err()}
+	release:=func(){<-g.requestSlots}
+	g.rateMu.Lock();delay:=time.Until(g.nextRequest);g.rateMu.Unlock()
+	if delay>0{if err:=sleepContext(ctx,delay);err!=nil{release();return nil,err}}
+	g.rateMu.Lock();g.nextRequest=time.Now().Add(g.interval);g.rateMu.Unlock()
+	return release,nil
+}
+
+func (g *Gemini) cooldown(resp *http.Response){
+	if g.requestSlots==nil{return}
+	delay:=30*time.Second
+	if seconds,err:=strconv.Atoi(resp.Header.Get("Retry-After"));err==nil&&seconds>0{delay=time.Duration(seconds)*time.Second
+	}else if when,err:=http.ParseTime(resp.Header.Get("Retry-After"));err==nil&&time.Until(when)>0{delay=time.Until(when)}
+	g.rateMu.Lock()
+	if next:=time.Now().Add(delay);next.After(g.nextRequest){g.nextRequest=next}
+	g.rateMu.Unlock()
+}
+
 func (g *Gemini) doGenerate(ctx context.Context, payload []byte, tasks []geminiTask) (map[string]string, bool, error) {
+	release,err:=g.waitRequest(ctx);if err!=nil{return nil,false,err};defer release()
 	endpoint := strings.TrimSpace(g.Endpoint)
 	if endpoint == "" {
 		model := strings.TrimSpace(g.Model)
@@ -251,10 +335,13 @@ func (g *Gemini) doGenerate(ctx context.Context, payload []byte, tasks []geminiT
 		return nil, true, fmt.Errorf("Gemini request: %w", err)
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
+	if readErr!=nil{return nil,true,fmt.Errorf("Gemini response read failed: %w",readErr)}
+	if len(data)>16<<20{return nil,false,fmt.Errorf("Gemini response exceeds size limit")}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		retry := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-		return nil, retry, fmt.Errorf("Gemini: status %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		if resp.StatusCode==http.StatusTooManyRequests{g.cooldown(resp)}
+		return nil, retry, fmt.Errorf("Gemini: HTTP status %d", resp.StatusCode)
 	}
 
 	var response geminiResponse
@@ -264,6 +351,7 @@ func (g *Gemini) doGenerate(ctx context.Context, payload []byte, tasks []geminiT
 	if len(response.Candidates) == 0 {
 		return nil, false, fmt.Errorf("Gemini returned no candidate")
 	}
+	if reason:=response.Candidates[0].FinishReason;reason!=""&&reason!="STOP"{return nil,false,fmt.Errorf("Gemini incomplete generation: %s",reason)}
 	var text strings.Builder
 	for _, part := range response.Candidates[0].Content.Parts {
 		text.WriteString(part.Text)
@@ -277,14 +365,20 @@ func (g *Gemini) doGenerate(ctx context.Context, payload []byte, tasks []geminiT
 	}
 
 	expected := make(map[string]bool, len(tasks))
+	originals:=make(map[string]string,len(tasks))
 	for _, task := range tasks {
 		expected[task.ID] = true
+		originals[task.ID]=task.Text
 	}
 	out := make(map[string]string, len(decoded.Translations))
+	duplicates:=map[string]bool{}
 	for _, item := range decoded.Translations {
 		if !expected[item.ID] || strings.TrimSpace(item.Translated) == "" {
 			continue
 		}
+		if LooksEnglishHTML(originals[item.ID]) && strings.TrimSpace(originals[item.ID])==strings.TrimSpace(item.Translated){continue}
+		if duplicates[item.ID]{continue}
+		if _,ok:=out[item.ID];ok{delete(out,item.ID);duplicates[item.ID]=true;continue}
 		out[item.ID] = strings.TrimSpace(item.Translated)
 	}
 	if len(out) != len(expected) {
@@ -295,7 +389,7 @@ func (g *Gemini) doGenerate(ctx context.Context, payload []byte, tasks []geminiT
 			}
 		}
 		sort.Strings(missing)
-		return nil, false, fmt.Errorf("Gemini omitted %d chunk(s): %s", len(missing), strings.Join(missing, ","))
+		return out, false, fmt.Errorf("Gemini omitted %d chunk(s): %s", len(missing), strings.Join(missing, ","))
 	}
 	return out, false, nil
 }
