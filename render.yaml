@@ -3,12 +3,14 @@ services:
     name: fever-bridge
     runtime: go
     plan: free
-    buildCommand: go build -trimpath -ldflags="-s -w" -o bin/fever-bridge ./cmd/server
+    buildCommand: go test ./... && go build -trimpath -ldflags="-s -w" -o bin/fever-bridge ./cmd/server
     startCommand: ./bin/fever-bridge
     healthCheckPath: /healthz
     envVars:
       # Render generates this secret; copy it from Environment into /setup/.
       - key: SETUP_TOKEN
+        generateValue: true
+      - key: REFRESH_TOKEN
         generateValue: true
       - key: GITHUB_REPOSITORY
         value: nameN0tNULL/fever-bridge
@@ -19,7 +21,7 @@ services:
       - key: FULLTEXT_PLUGIN
         value: morss-lite
       - key: GEMINI_MODEL
-        value: gemini-3.1-flash-lite
+        value: gemini-3.5-flash-lite
       # Set DATABASE_URL, or PGHOST / PGPORT / PGDATABASE / PGUSER /
       # PGPASSWORD / PGSSLMODE manually in the Render Environment page.
       # Optional: GEMINI_API_KEY and the existing translation fallback secrets.
