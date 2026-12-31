@@ -27,10 +27,15 @@ type Handler struct {
 	fetch     *fetch.Client
 	adminUser string
 	adminPass string
+	verify func(string, string) bool
 }
 
 func New(next http.Handler, cat *catalog.Catalog, user, pass string) http.Handler {
 	return &Handler{next: next, catalog: cat, fetch: fetch.New(), adminUser: user, adminPass: pass}
+}
+
+func NewWithVerifier(next http.Handler, cat *catalog.Catalog, verify func(string, string) bool) http.Handler {
+	return &Handler{next: next, catalog: cat, fetch: fetch.New(), verify: verify}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -81,6 +86,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) authorized(r *http.Request) bool {
 	u, p, ok := r.BasicAuth()
+	if h.verify != nil { return ok && h.verify(u, p) }
 	return ok && secureEq(u, h.adminUser) && secureEq(p, h.adminPass)
 }
 
