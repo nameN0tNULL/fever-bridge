@@ -14,12 +14,15 @@ type StorageStats struct {
 	Sources        int64 `json:"sources"`
 	FeedItems      int64 `json:"feed_items"`
 	ItemStates     int64 `json:"item_states"`
+	ReadyArticles int64 `json:"ready_articles"`
+	PendingArticles int64 `json:"pending_articles"`
+	TranslationChunks int64 `json:"translation_chunks"`
 }
 
 // Prune enforces the storage policy even after long periods without requests.
 // Unread and saved Fever items are exempt from metadata pruning so a client can
-// refresh without losing items it has not consumed yet. Article bodies are
-// never stored in PostgreSQL in the first place.
+// refresh without losing items it has not consumed yet. The separate bounded
+// refresh cache has its own retention policy.
 func (s *Store) Prune(ctx context.Context) error {
 	if !s.Enabled() {
 		return nil
@@ -71,7 +74,10 @@ func (s *Store) Stats(ctx context.Context) (StorageStats, error) {
 			pg_total_relation_size('item_state'),
 			(SELECT COUNT(*) FROM sources),
 			(SELECT COUNT(*) FROM feed_items),
-			(SELECT COUNT(*) FROM item_state)`).Scan(
+			(SELECT COUNT(*) FROM item_state),
+			(SELECT COALESCE(SUM(ready_count),0) FROM (SELECT DISTINCT ON(source_id) ready_count FROM source_refresh ORDER BY source_id,updated_at DESC) q),
+			(SELECT COALESCE(SUM(pending_count),0) FROM (SELECT DISTINCT ON(source_id) pending_count FROM source_refresh ORDER BY source_id,updated_at DESC) q),
+			(SELECT COUNT(*) FROM translation_chunks)`).Scan(
 		&out.DatabaseBytes,
 		&out.SourcesBytes,
 		&out.StateBytes,
@@ -80,6 +86,7 @@ func (s *Store) Stats(ctx context.Context) (StorageStats, error) {
 		&out.Sources,
 		&out.FeedItems,
 		&out.ItemStates,
+		&out.ReadyArticles,&out.PendingArticles,&out.TranslationChunks,
 	)
 	if err != nil {
 		return StorageStats{}, err

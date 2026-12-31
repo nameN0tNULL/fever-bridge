@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 type Translator interface {
@@ -414,4 +415,14 @@ func cacheKey(text, sourceLang, targetLang string) string {
 
 func BilingualHTML(chinese, english string) string {
 	return `<div class="feverbridge-bilingual"><section lang="zh-CN"><h3>中文</h3>` + chinese + `</section><hr><section lang="en"><h3>English</h3>` + english + `</section></div>`
+}
+
+// PlainTextHTML renders the readable text of a translated title.
+func PlainTextHTML(input string) string {return htmlToPlainText(input)}
+
+// Includes short English headlines that the body-only heuristic skips.
+func NeedsChineseTranslation(input string)bool{
+	plain:=htmlToPlainText(input);latin,han:=0,0
+	for _,r:=range plain{if unicode.In(r,unicode.Han){han++}else if unicode.IsLetter(r)&&unicode.In(r,unicode.Latin){latin++}}
+	return latin>=3&&latin>=han*2
 }

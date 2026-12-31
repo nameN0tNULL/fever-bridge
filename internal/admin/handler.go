@@ -125,8 +125,10 @@ func (h *Handler) listSources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	states := map[string]any{}
+	progress:=map[string]any{}
 	if h.catalog != nil {
 		if db := h.catalog.Database(); db != nil && db.Enabled() {
+			if got,err:=db.ListRefreshProgress(r.Context());err==nil{for k,v:=range got{progress[k]=v}}
 			if got, err := db.ListSourceStates(r.Context()); err == nil {
 				for k, v := range got {
 					states[k] = v
@@ -140,7 +142,7 @@ func (h *Handler) listSources(w http.ResponseWriter, r *http.Request) {
 		backend = h.catalog.Backend()
 		writable = h.catalog.Writable()
 	}
-	jsonResponse(w, map[string]any{"sources": cfg.Sources, "states": states, "writable": writable, "backend": backend})
+	jsonResponse(w, map[string]any{"sources": cfg.Sources, "states": states, "progress":progress, "writable": writable, "backend": backend})
 }
 
 func (h *Handler) createSource(w http.ResponseWriter, r *http.Request) {

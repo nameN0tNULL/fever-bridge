@@ -186,6 +186,7 @@ func loadArticles(ctx context.Context, sourceID string, candidates []candidate, 
 			for i := range jobs {
 				c := candidates[i]
 				item := makeItem(sourceID, c, metadataHTML(c.title, c.link), c.published)
+				item.FullTextState="failed"
 				if data, finalURL, err := fetcher.Get(ctx, c.link); err == nil {
 					title, published := articleMetadata(data)
 					if title != "" {
@@ -197,6 +198,7 @@ func loadArticles(ctx context.Context, sourceID string, candidates []candidate, 
 					if fragment := extractArticleBody(data); fragment != "" {
 						if body := strings.TrimSpace(fulltext.Extract([]byte(fragment), finalURL)); body != "" {
 							item.Content = body
+							item.FullTextState="ready"
 						}
 					}
 					item.URL = finalURL

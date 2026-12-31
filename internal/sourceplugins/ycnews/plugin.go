@@ -13,7 +13,7 @@ import (
 	"github.com/nameN0tNULL/fever-bridge/internal/sourceplugins"
 )
 
-const maxItems = 8
+const maxItems = 20
 
 type plugin struct{}
 
@@ -68,10 +68,12 @@ func loadFullText(ctx context.Context, items []feed.Item, fetcher sourceplugins.
 			defer wg.Done()
 			for i := range jobs {
 				it := items[i]
+				it.FullTextState="failed"
 				if shouldFetchArticle(it.URL) {
 					if data, finalURL, err := fetcher.Get(ctx, it.URL); err == nil {
 						if body := strings.TrimSpace(fulltext.Extract(data, finalURL)); body != "" {
 							it.Content = body
+							it.FullTextState="ready"
 						}
 						it.URL = finalURL
 						if it.GUID == "" {
@@ -79,6 +81,7 @@ func loadFullText(ctx context.Context, items []feed.Item, fetcher sourceplugins.
 						}
 					}
 				}
+				if !shouldFetchArticle(it.URL)&&it.FullTextState!="ready" {it.FullTextState="source_only"}
 				results <- result{index: i, item: it}
 			}
 		}()

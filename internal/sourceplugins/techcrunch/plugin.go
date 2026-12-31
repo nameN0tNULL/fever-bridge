@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	maxItems       = 4
+	maxItems       = 20
 	fetchWorkers   = 4
 	fullTextCutoff = 1200
 )
@@ -55,11 +55,7 @@ func (plugin) Load(ctx context.Context, src config.Source, fetcher sourceplugins
 		parsed.Items = append([]feed.Item(nil), parsed.Items[len(parsed.Items)-maxItems:]...)
 	}
 	if src.FullText {
-		var fullCount int
-		parsed.Items, fullCount = loadFullText(ctx, parsed.Items, fetcher)
-		if len(parsed.Items) > 0 && fullCount == 0 {
-			return feed.Parsed{}, fmt.Errorf("TechCrunch full text unavailable for all %d selected item(s)", len(parsed.Items))
-		}
+		parsed.Items, _ = loadFullText(ctx, parsed.Items, fetcher)
 	}
 	sort.Slice(parsed.Items, func(i, j int) bool {
 		if parsed.Items[i].Published.Equal(parsed.Items[j].Published) {
@@ -102,6 +98,7 @@ func loadFullText(ctx context.Context, items []feed.Item, fetcher sourceplugins.
 						}
 					}
 				}
+				if full {it.FullTextState="ready"}else{it.FullTextState="failed"}
 				results <- result{index: i, item: it, full: full}
 			}
 		}()

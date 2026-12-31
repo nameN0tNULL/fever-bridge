@@ -15,6 +15,7 @@ import (
 type Client struct {
 	http    *http.Client
 	maxBody int64
+	slots chan struct{}
 }
 
 func New() *Client {
@@ -24,6 +25,9 @@ func New() *Client {
 		TLSHandshakeTimeout:   8 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
 		IdleConnTimeout:       30 * time.Second,
+		MaxConnsPerHost:4,
+		MaxIdleConns:16,
+		MaxIdleConnsPerHost:2,
 	}
 	c := &http.Client{Transport: tr, Timeout: 15 * time.Second}
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -35,10 +39,11 @@ func New() *Client {
 		}
 		return nil
 	}
-	return &Client{http: c, maxBody: 4 << 20}
+	return &Client{http: c, maxBody: 4 << 20,slots:make(chan struct{},4)}
 }
 
 func (c *Client) Get(ctx context.Context, rawURL string) ([]byte, string, error) {
+	if c.slots!=nil{select{case c.slots<-struct{}{}:defer func(){<-c.slots}();case <-ctx.Done():return nil,"",ctx.Err()}}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, "", err

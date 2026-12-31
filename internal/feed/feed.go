@@ -20,6 +20,7 @@ type Item struct {
 	URL       string
 	GUID      string
 	Content   string
+	FullTextState string `json:",omitempty"`
 	Published time.Time
 }
 
