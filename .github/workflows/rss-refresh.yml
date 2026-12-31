@@ -1,0 +1,28 @@
+name: Refresh RSS
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,37 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: rss-refresh
+  cancel-in-progress: false
+jobs:
+  refresh:
+    # Explicit opt-in: no hosted runner is used by scheduled events until enabled.
+    if: vars.RSS_REFRESH_ENABLED == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger due RSS jobs (not a keep-alive ping)
+        env:
+          REFRESH_TOKEN: ${{ secrets.RSS_REFRESH_TOKEN }}
+        run: |
+          if [ -z "$REFRESH_TOKEN" ]; then
+            echo "Configure repository secret RSS_REFRESH_TOKEN first." >&2
+            exit 1
+          fi
+          curl --silent --show-error --fail --max-time 100 --retry 2 --retry-delay 10 \
+            -X POST -H "Authorization: Bearer $REFRESH_TOKEN" \
+            https://fever-bridge.onrender.com/internal/refresh
