@@ -92,6 +92,15 @@ func (s *Store) Enabled() bool { return s != nil && s.db != nil }
 
 func (s *Store) migrate(ctx context.Context) error {
 	statements := []string{
+		`CREATE TABLE IF NOT EXISTS feverbridge_credentials (
+			id SMALLINT PRIMARY KEY CHECK (id=1),
+			admin_username VARCHAR(64) NOT NULL,
+			admin_hash TEXT NOT NULL,
+			fever_username VARCHAR(64) NOT NULL,
+			fever_hash CHAR(64) NOT NULL,
+			rss_hash CHAR(64) NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
 		`CREATE TABLE IF NOT EXISTS sources (
 			id VARCHAR(64) PRIMARY KEY,
 			title VARCHAR(512) NOT NULL,

@@ -49,15 +49,28 @@ type Server struct {
 	gemini                                               *translation.Gemini
 	jobs                                                 *sourceJobs
 	adminUser, adminPass, feverUser, feverPass, rssToken string
+	credentials *database.Credentials
 	cacheMu                                              sync.Mutex
 	cache                                                map[string]cached
 }
 
 func New(cat *catalog.Catalog, db *database.Store) (*Server, error) {
+	return newServer(cat, db, nil)
+}
+
+func NewWithCredentials(cat *catalog.Catalog, db *database.Store, credentials *database.Credentials) (*Server, error) {
+	if credentials == nil {
+		return nil, fmt.Errorf("credentials are required")
+	}
+	return newServer(cat, db, credentials)
+}
+
+func newServer(cat *catalog.Catalog, db *database.Store, credentials *database.Credentials) (*Server, error) {
 	if cat == nil {
 		return nil, fmt.Errorf("source catalog is required")
 	}
 	s := &Server{
+		credentials: credentials,
 		catalog:    cat,
 		db:         db,
 		fetch:      fetch.New(),
@@ -71,7 +84,7 @@ func New(cat *catalog.Catalog, db *database.Store) (*Server, error) {
 		rssToken:   os.Getenv("RSS_TOKEN"),
 		cache:      map[string]cached{},
 	}
-	if s.adminPass == "" || s.feverPass == "" || len(s.rssToken) < 24 {
+	if credentials == nil && (s.adminPass == "" || s.feverPass == "" || len(s.rssToken) < 24) {
 		return nil, fmt.Errorf("ADMIN_PASSWORD and FEVER_PASSWORD are required; RSS_TOKEN must be at least 24 characters")
 	}
 	return s, nil
@@ -110,7 +123,7 @@ func securityHeaders(next http.Handler) http.Handler {
 func (s *Server) adminAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, p, ok := r.BasicAuth()
-		if !ok || !secureEq(u, s.adminUser) || !secureEq(p, s.adminPass) {
+		if !ok || !s.validAdmin(u, p) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="FeverBridge Admin"`)
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
@@ -212,7 +225,18 @@ func (s *Server) fever(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(out)
 }
 
+func (s *Server) validAdmin(user, pass string) bool {
+	if s.credentials != nil { return s.credentials.ValidAdmin(user, pass) }
+	return secureEq(user, s.adminUser) && secureEq(pass, s.adminPass)
+}
+
+func (s *Server) validRSS(token string) bool {
+	if s.credentials != nil { return s.credentials.ValidRSS(token) }
+	return secureEq(token, s.rssToken)
+}
+
 func (s *Server) validFever(got string) bool {
+	if s.credentials != nil { return s.credentials.ValidFever(got) }
 	sum := md5.Sum([]byte(s.feverUser + ":" + s.feverPass))
 	expected := hex.EncodeToString(sum[:])
 	return secureEq(got, expected)
@@ -368,7 +392,7 @@ func (s *Server) sourceByFeedID(id int64) *config.Source {
 
 func (s *Server) rss(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) != 3 || parts[0] != "rss" || !secureEq(parts[1], s.rssToken) {
+	if len(parts) != 3 || parts[0] != "rss" || !s.validRSS(parts[1]) {
 		http.NotFound(w, r)
 		return
 	}
