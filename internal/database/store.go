@@ -115,6 +115,21 @@ func (s *Store) migrate(ctx context.Context) error {
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
+		`CREATE TABLE IF NOT EXISTS source_refresh (
+			source_id VARCHAR(64) NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+			config_key VARCHAR(128) NOT NULL,
+			payload JSONB NOT NULL,
+			ready_count INTEGER NOT NULL DEFAULT 0,
+			pending_count INTEGER NOT NULL DEFAULT 0,
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			PRIMARY KEY(source_id,config_key)
+		)`,
+		`CREATE TABLE IF NOT EXISTS translation_chunks (
+			cache_key VARCHAR(64) PRIMARY KEY,
+			translated TEXT NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS translation_chunks_created_idx ON translation_chunks(created_at)`,
 		`CREATE TABLE IF NOT EXISTS source_state (
 			source_id VARCHAR(64) PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
 			state VARCHAR(16) NOT NULL DEFAULT 'idle' CHECK (state IN ('idle','processing','ready','failed')),
