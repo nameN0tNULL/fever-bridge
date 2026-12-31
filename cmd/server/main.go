@@ -139,28 +139,26 @@ func readyHandler(cat *catalog.Catalog, db *database.Store, cred *database.Crede
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		srv.StartRefreshScheduler()
 		if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
-			payload := map[string]any{"status":"ok", "persistence":cat.Backend(), "initialized":true}
+			status := "ok"
 			if db != nil && db.Enabled() {
 				ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-				stats, statsErr := db.Stats(ctx)
-				cancel()
-				if statsErr != nil {
-					payload["status"] = "degraded"
-					payload["database_ok"] = false
-				} else {
-					payload["database_ok"] = true
-					payload["database"] = stats
+				if err := db.Ping(ctx); err != nil {
+					status = "degraded"
 				}
-			} else {
-				payload["database_ok"] = false
+				cancel()
 			}
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			_ = json.NewEncoder(w).Encode(payload)
+			writePublicHealth(w, status)
 			return
 		}
 		appHandler.ServeHTTP(w, r)
 	}), nil
+}
+
+// Public health deliberately omits topology, storage and article statistics.
+func writePublicHealth(w http.ResponseWriter, status string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": status})
 }
 
 // DATABASE_URL takes precedence. Otherwise construct a URL from standard

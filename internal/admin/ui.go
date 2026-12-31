@@ -26,12 +26,12 @@ const pageHTML = `<!doctype html>
 <div class="actions"><button class="primary" type="submit">保存</button><button type="button" id="reset-button">清空</button><span id="mode" class="pill">新增</span></div>
 </form>
 </section>
-<section class="card"><h2>状态</h2><button type="button" id="refresh-status">刷新状态</button><div id="status">Loading…</div></section>
+<section class="card"><h2>状态</h2><button type="button" id="refresh-status">刷新状态</button><div id="status">Loading…</div><p id="runtime-stats" class="muted"></p></section>
 <section class="card">
 <h2>已配置消息源</h2>
 <table><thead><tr><th>ID / 标题</th><th>加工状态</th><th class="hide-small">分组</th><th>类型</th><th class="hide-small">URL</th><th>操作</th></tr></thead><tbody id="sources"></tbody></table>
 </section>
-<script src="/admin/app.js?v=3" defer></script>
+<script src="/admin/app.js?v=4" defer></script>
 </body></html>`
 
 const appJS = `
@@ -63,7 +63,8 @@ function render(){
   document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>removeSource(b.dataset.del));
 }
 async function loadPlugins(){try{const d=await api('/admin/api/plugins');translationConfigured=!!d.translation_configured;defaultFulltextPlugin=d.default_fulltext_plugin||'morss-lite';const p=$('#plugin');const current=p.value;let options='<option value="">通用 RSS/Atom</option>';for(const id of (d.plugins||[])){options+='<option value="'+esc(id)+'">'+esc(pluginLabel(id))+'</option>';}p.innerHTML=options;p.value=current;const fp=$('#fulltext_plugin');const fcurrent=fp.value||defaultFulltextPlugin;let foptions='';for(const id of (d.fulltext_plugins||[])){foptions+='<option value="'+esc(id)+'">'+esc(fulltextLabel(id))+'</option>';}if(!foptions)foptions='<option value="morss-lite">morss-lite</option>';fp.innerHTML=foptions;fp.value=[...fp.options].some(o=>o.value===fcurrent)?fcurrent:defaultFulltextPlugin;updateFulltextControls();updateTranslationNote();}catch(e){setStatus(e.message)}}
-async function load(){try{const d=await api('/admin/api/sources');sources=d.sources||[];sourceStates=d.states||{};progress=d.progress||{};backend=d.backend||'memory';render();if(backend==='postgresql')setStatus('持久化：PostgreSQL。已加载 '+sources.length+' 个订阅源，保存立即生效；数据库保存近期加工进度、正文和完整译文；失败条目自动重试。');else if(backend==='github')setStatus('持久化：GitHub fallback。设置 DATABASE_URL 后会切换到 PostgreSQL。');else setStatus('只读/内存模式：请配置 DATABASE_URL 或 GitHub persistence。');}catch(e){setStatus(e.message)}}
+async function loadRuntime(){try{const r=await api('/admin/api/status');const s=r.database;$('#runtime-stats').textContent=s?('数据库：'+(r.database_ok?'正常':'异常')+'；容量 '+(s.database_bytes/1048576).toFixed(2)+' MiB；已就绪 '+s.ready_articles+' 篇，待处理 '+s.pending_articles+' 篇，翻译分块 '+s.translation_chunks+' 个。'):(r.status==='degraded'?'数据库统计暂不可用。':'');}catch(e){$('#runtime-stats').textContent='运行统计暂不可用。';}}
+async function load(){void loadRuntime();try{const d=await api('/admin/api/sources');sources=d.sources||[];sourceStates=d.states||{};progress=d.progress||{};backend=d.backend||'memory';render();if(backend==='postgresql')setStatus('持久化：PostgreSQL。已加载 '+sources.length+' 个订阅源，保存立即生效；数据库保存近期加工进度、正文和完整译文；失败条目自动重试。');else if(backend==='github')setStatus('持久化：GitHub fallback。设置 DATABASE_URL 后会切换到 PostgreSQL。');else setStatus('只读/内存模式：请配置 DATABASE_URL 或 GitHub persistence。');}catch(e){setStatus(e.message)}}
 function edit(id){const s=sources.find(x=>x.ID===id);if(!s)return;editing=id;$('#id').value=s.ID;$('#id').disabled=true;$('#title').value=s.Title;$('#url').value=s.URL;$('#group').value=s.Group||'Subscriptions';$('#selector').value=s.Selector||'';$('#plugin').value=s.Plugin||'';$('#full_text').checked=!!s.FullText;$('#fulltext_plugin').value=s.FullTextPlugin||defaultFulltextPlugin;$('#bilingual').checked=!!s.Bilingual;$('#mode').textContent='编辑 '+id;updateFulltextControls();updateTranslationNote();window.scrollTo({top:0,behavior:'smooth'});}
 function resetForm(){editing=null;HTMLFormElement.prototype.reset.call($('#source-form'));$('#group').value='Subscriptions';$('#full_text').checked=false;$('#bilingual').checked=false;$('#fulltext_plugin').value=defaultFulltextPlugin;$('#id').disabled=false;$('#mode').textContent='新增';updateFulltextControls();updateTranslationNote();}
 function payload(){const sourcePlugin=$('#plugin').value;const fullText=$('#full_text').checked;return {ID:$('#id').value.trim(),Title:$('#title').value.trim(),URL:$('#url').value.trim(),Group:$('#group').value.trim()||'Subscriptions',FullText:fullText,FullTextPlugin:(fullText&&!sourcePlugin)?($('#fulltext_plugin').value||defaultFulltextPlugin):'',Selector:$('#selector').value.trim(),Plugin:sourcePlugin,Bilingual:$('#bilingual').checked};}

@@ -156,9 +156,9 @@ func (w *Webhook) TranslateHTML(ctx context.Context, input, sourceLang, targetLa
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		message := strings.TrimSpace(string(body))
 		if isDailyQuotaError(message) {
-			w.blockFor(time.Hour, message)
+			w.blockFor(time.Hour, "daily quota exhausted")
 		}
-		return "", fmt.Errorf("translation webhook: status %d: %s", resp.StatusCode, message)
+		return "", fmt.Errorf("translation webhook: HTTP status %d", resp.StatusCode)
 	}
 	var out response
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -272,7 +272,7 @@ func (a *Azure) translateChunk(ctx context.Context, text, sourceLang, targetLang
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("Azure Translator: status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", fmt.Errorf("Azure Translator: HTTP status %d", resp.StatusCode)
 	}
 	var result []struct {
 		Translations []struct {

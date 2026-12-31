@@ -2,7 +2,7 @@
 
 A small, private, database-free RSS + Fever API bridge designed for a free Render Web Service.
 
-Current production test instance: `https://fever-bridge.onrender.com`.
+Deployment URL: use the HTTPS address assigned to your own Render service.
 
 ## Current features
 
@@ -250,6 +250,8 @@ Then open `http://localhost:8080/admin/`.
 
 - Keep Render HTTPS enabled.
 - Never commit passwords, RSS tokens, GitHub tokens, Gemini API keys, Azure keys, or translation webhook tokens.
+- Public `/healthz` reports only status. Sign in to `/admin/` for private database and refresh statistics.
+- See [security guidance](SECURITY.md) for token handling and public deployment precautions.
 - The upstream fetcher refuses private/link-local/loopback destinations, including redirects.
 - Plugin sources do not implicitly fall back to scraping arbitrary public article URLs for full text.
 - Reuters Radar never fetches Reuters public article bodies.

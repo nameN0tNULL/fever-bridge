@@ -1,3 +1,20 @@
 /bin/
-.env
 .DS_Store
+
+# Local configuration and credential files
+.env
+.env.*
+!.env.example
+.envrc
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+/secrets/
+/backups/
+*.pem
+*.key
+*.p12
+*.pfx
+*.dump
+*.sql.gz
+*.bak
