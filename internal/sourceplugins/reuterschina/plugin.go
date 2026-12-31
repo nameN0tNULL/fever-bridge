@@ -40,6 +40,7 @@ func (Plugin) Load(ctx context.Context, src config.Source, fetcher sourceplugins
 	if parsed.SiteURL == "" {
 		parsed.SiteURL = src.URL
 	}
+	for i:=range parsed.Items{parsed.Items[i].FullTextState="source_only"}
 	return parsed, nil
 }
 
