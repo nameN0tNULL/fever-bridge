@@ -174,4 +174,4 @@ var setupPage = template.Must(template.New("setup").Parse(`<!doctype html>
 </details><small>管理员密码、Fever 和 RSS 认证信息只以不可逆校验值存于数据库。请保存初始化成功页生成的凭证。</small>
 <button type="submit">初始化并启动服务</button></form>
 {{else}}<h2>等待配置</h2><p>请在 Render 的 Environment 页面设置数据库连接变量，并保存、重新部署。之后刷新本页继续初始化。</p>{{end}}
-{{end}}</main></body></html>`)
+{{end}}</main></body></html>`))
