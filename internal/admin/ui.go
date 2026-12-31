@@ -12,7 +12,7 @@ const pageHTML = `<!doctype html>
 </head>
 <body>
 <h1>FeverBridge</h1>
-<p class="muted">Private RSS / Fever bridge. PostgreSQL 模式下配置和轻量状态直接持久化，无需重新部署；正文和译文只保存在 Render 内存。</p>
+<p class="muted">Private RSS / Fever bridge. PostgreSQL 模式下配置和轻量状态直接持久化，无需重新部署；近期正文、译文和加工进度保存在 PostgreSQL（自动清理）。</p>
 <section class="card">
 <h2>添加 / 编辑消息源</h2>
 <form id="source-form">
@@ -26,18 +26,19 @@ const pageHTML = `<!doctype html>
 <div class="actions"><button class="primary" type="submit">保存</button><button type="button" id="reset-button">清空</button><span id="mode" class="pill">新增</span></div>
 </form>
 </section>
-<section class="card"><h2>状态</h2><div id="status">Loading…</div></section>
+<section class="card"><h2>状态</h2><button type="button" id="refresh-status">刷新状态</button><div id="status">Loading…</div></section>
 <section class="card">
 <h2>已配置消息源</h2>
 <table><thead><tr><th>ID / 标题</th><th>加工状态</th><th class="hide-small">分组</th><th>类型</th><th class="hide-small">URL</th><th>操作</th></tr></thead><tbody id="sources"></tbody></table>
 </section>
-<script src="/admin/app.js?v=2" defer></script>
+<script src="/admin/app.js?v=3" defer></script>
 </body></html>`
 
 const appJS = `
 const $ = s => document.querySelector(s);
 let sources = [];
 let sourceStates = {};
+let progress = {};
 let editing = null;
 let translationConfigured = false;
 let backend = 'memory';
@@ -47,7 +48,7 @@ function setStatus(v){$('#status').textContent=typeof v==='string'?v:JSON.string
 async function api(url,opts={}){const r=await fetch(url,opts);const text=await r.text();let data;try{data=JSON.parse(text)}catch{data=text}if(!r.ok)throw new Error(typeof data==='string'?data:(data.error||JSON.stringify(data)));return data;}
 function pluginLabel(id){if(id==='reuters-radar')return 'Reuters Radar（免费：GDELT + Google News）';if(id==='reuters-china')return 'Reuters China（授权源）';return id;}
 function fulltextLabel(id){if(id==='morss-lite')return 'morss-lite（推荐）';return id;}
-function stateCell(id){const s=sourceStates[id];if(!s)return '<span class="pill state-idle">memory</span>';const st=s.state||'idle';let detail='';if(s.last_success_at)detail='<br><small>成功 '+esc(new Date(s.last_success_at).toLocaleString())+'</small>';if(st==='failed'&&s.last_error)detail='<br><small title="'+esc(s.last_error)+'">'+esc(String(s.last_error).slice(0,70))+'</small>';if(s.item_count)detail+='<br><small>'+esc(s.item_count)+' items</small>';return '<span class="pill state-'+esc(st)+'">'+esc(st)+'</span>'+detail;}
+function stateCell(id){const s=sourceStates[id];if(!s)return '<span class="pill state-idle">memory</span>';const st=s.state||'idle';let detail='';if(s.last_success_at)detail='<br><small>成功 '+esc(new Date(s.last_success_at).toLocaleString())+'</small>';if(st==='failed'&&s.last_error)detail='<br><small title="'+esc(s.last_error)+'">'+esc(String(s.last_error).slice(0,70))+'</small>';const p=progress[id];if(p){detail+='<br><small>已完成 '+esc(p.ready)+' · 待处理 '+esc(p.pending)+'</small>';}else if(s.item_count)detail+='<br><small>'+esc(s.item_count)+' items</small>';return '<span class="pill state-'+esc(st)+'">'+esc(st)+'</span>'+detail;}
 function render(){
   let html='';
   for(const s of sources){
@@ -62,7 +63,7 @@ function render(){
   document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>removeSource(b.dataset.del));
 }
 async function loadPlugins(){try{const d=await api('/admin/api/plugins');translationConfigured=!!d.translation_configured;defaultFulltextPlugin=d.default_fulltext_plugin||'morss-lite';const p=$('#plugin');const current=p.value;let options='<option value="">通用 RSS/Atom</option>';for(const id of (d.plugins||[])){options+='<option value="'+esc(id)+'">'+esc(pluginLabel(id))+'</option>';}p.innerHTML=options;p.value=current;const fp=$('#fulltext_plugin');const fcurrent=fp.value||defaultFulltextPlugin;let foptions='';for(const id of (d.fulltext_plugins||[])){foptions+='<option value="'+esc(id)+'">'+esc(fulltextLabel(id))+'</option>';}if(!foptions)foptions='<option value="morss-lite">morss-lite</option>';fp.innerHTML=foptions;fp.value=[...fp.options].some(o=>o.value===fcurrent)?fcurrent:defaultFulltextPlugin;updateFulltextControls();updateTranslationNote();}catch(e){setStatus(e.message)}}
-async function load(){try{const d=await api('/admin/api/sources');sources=d.sources||[];sourceStates=d.states||{};backend=d.backend||'memory';render();if(backend==='postgresql')setStatus('持久化：PostgreSQL。已加载 '+sources.length+' 个订阅源，保存立即生效；数据库只存配置、状态、轻量文章索引和 Fever 状态，不存正文/译文。');else if(backend==='github')setStatus('持久化：GitHub fallback。设置 DATABASE_URL 后会切换到 PostgreSQL。');else setStatus('只读/内存模式：请配置 DATABASE_URL 或 GitHub persistence。');}catch(e){setStatus(e.message)}}
+async function load(){try{const d=await api('/admin/api/sources');sources=d.sources||[];sourceStates=d.states||{};progress=d.progress||{};backend=d.backend||'memory';render();if(backend==='postgresql')setStatus('持久化：PostgreSQL。已加载 '+sources.length+' 个订阅源，保存立即生效；数据库保存近期加工进度、正文和完整译文；失败条目自动重试。');else if(backend==='github')setStatus('持久化：GitHub fallback。设置 DATABASE_URL 后会切换到 PostgreSQL。');else setStatus('只读/内存模式：请配置 DATABASE_URL 或 GitHub persistence。');}catch(e){setStatus(e.message)}}
 function edit(id){const s=sources.find(x=>x.ID===id);if(!s)return;editing=id;$('#id').value=s.ID;$('#id').disabled=true;$('#title').value=s.Title;$('#url').value=s.URL;$('#group').value=s.Group||'Subscriptions';$('#selector').value=s.Selector||'';$('#plugin').value=s.Plugin||'';$('#full_text').checked=!!s.FullText;$('#fulltext_plugin').value=s.FullTextPlugin||defaultFulltextPlugin;$('#bilingual').checked=!!s.Bilingual;$('#mode').textContent='编辑 '+id;updateFulltextControls();updateTranslationNote();window.scrollTo({top:0,behavior:'smooth'});}
 function resetForm(){editing=null;HTMLFormElement.prototype.reset.call($('#source-form'));$('#group').value='Subscriptions';$('#full_text').checked=false;$('#bilingual').checked=false;$('#fulltext_plugin').value=defaultFulltextPlugin;$('#id').disabled=false;$('#mode').textContent='新增';updateFulltextControls();updateTranslationNote();}
 function payload(){const sourcePlugin=$('#plugin').value;const fullText=$('#full_text').checked;return {ID:$('#id').value.trim(),Title:$('#title').value.trim(),URL:$('#url').value.trim(),Group:$('#group').value.trim()||'Subscriptions',FullText:fullText,FullTextPlugin:(fullText&&!sourcePlugin)?($('#fulltext_plugin').value||defaultFulltextPlugin):'',Selector:$('#selector').value.trim(),Plugin:sourcePlugin,Bilingual:$('#bilingual').checked};}
@@ -73,6 +74,7 @@ $('#full_text').onchange=updateFulltextControls;
 $('#plugin').onchange=updateFulltextControls;
 $('#source-form').onsubmit=async ev=>{ev.preventDefault();try{const p=payload();const target=editing?'/admin/api/sources/'+encodeURIComponent(editing):'/admin/api/sources';const method=editing?'PUT':'POST';const d=await api(target,{method,headers:{'content-type':'application/json'},body:JSON.stringify(p)});setStatus(d);resetForm();await load();}catch(e){setStatus(e.message)}};
 $('#reset-button').onclick=resetForm;
+$('#refresh-status').onclick=load;
 $('#probe').onclick=async()=>{const u=$('#url').value.trim();if(!u)return;try{setStatus('Probing…');const d=await api('/admin/api/probe',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:u})});setStatus(d);if(d.plugin_suggestion){$('#plugin').value=d.plugin_suggestion;if(d.plugin_suggestion==='reuters-radar'){$('#id').value=$('#id').value||'reuters-china';$('#title').value=$('#title').value||'Reuters China / 路透中国';$('#group').value='News';$('#full_text').checked=false;$('#bilingual').checked=true;updateFulltextControls();updateTranslationNote();}}else if(d.discovered_feed){$('#url').value=d.discovered_feed;}}catch(e){setStatus(e.message)}};
 async function removeSource(id){if(!confirm('删除 '+id+'？'))return;try{const d=await api('/admin/api/sources/'+encodeURIComponent(id),{method:'DELETE'});setStatus(d);await load();}catch(e){setStatus(e.message)}}
 try { resetForm(); } catch (e) { setStatus('表单初始化失败：'+e.message); }
